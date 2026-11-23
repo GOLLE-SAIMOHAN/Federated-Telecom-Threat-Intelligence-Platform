@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createApp } from "../src/app.js";
+import { runInference } from "../src/inferenceRunner.js";
 
 const artifacts = {
   centralized: { model: "RandomForestClassifier", metrics: { accuracy: 0.9 } },
@@ -136,4 +137,44 @@ test("returns an honest empty threat list when no events are available", async (
   await new Promise((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
   assert.equal(response.status, 200);
   assert.deepEqual(body.threats, []);
+});
+
+test("logs sanitized malformed upstream response diagnostics", async () => {
+  const previousUrl = process.env.INFERENCE_URL;
+  const previousApiKey = process.env.INFERENCE_API_KEY;
+  const previousFetch = globalThis.fetch;
+  const previousError = console.error;
+  const logs = [];
+  process.env.INFERENCE_URL = "http://inference.test";
+  process.env.INFERENCE_API_KEY = "test-key";
+  globalThis.fetch = async () => new Response(
+    '<html>token=do-not-log api_key=also-secret ' + "x".repeat(400),
+    { status: 502, statusText: "Bad Gateway", headers: { "content-type": "text/plain" } },
+  );
+  console.error = (...args) => logs.push(args.join(" "));
+
+  try {
+    await assert.rejects(
+      runInference("ip.len,tcp.port\n1,2\n", "request-diagnostic-test"),
+      (error) => error.code === "INFERENCE_INVALID_RESPONSE" && error.statusCode === 503,
+    );
+  } finally {
+    console.error = previousError;
+    globalThis.fetch = previousFetch;
+    if (previousUrl === undefined) delete process.env.INFERENCE_URL;
+    else process.env.INFERENCE_URL = previousUrl;
+    if (previousApiKey === undefined) delete process.env.INFERENCE_API_KEY;
+    else process.env.INFERENCE_API_KEY = previousApiKey;
+  }
+
+  const diagnostic = logs.map((entry) => JSON.parse(entry)).find(
+    (entry) => entry.event === "inference_invalid_response",
+  );
+  assert.ok(diagnostic);
+  assert.equal(diagnostic.request_id, "request-diagnostic-test");
+  assert.equal(diagnostic.status, 502);
+  assert.equal(diagnostic.content_type, "text/plain");
+  assert.ok(diagnostic.response_body_length > 300);
+  assert.ok(diagnostic.response_body_preview.length <= 300);
+  assert.doesNotMatch(diagnostic.response_body_preview, /do-not-log|also-secret|test-key/);
 });

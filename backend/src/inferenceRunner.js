@@ -17,9 +17,16 @@ function errorDetails(error) {
 }
 
 function sanitizeResponsePreview(body, contentType) {
-  if (contentType?.toLowerCase().includes("text/csv")) return "[redacted CSV response]";
-  return body.slice(0, 200)
-    .replace(/(?:api[-_ ]?key|authorization|token|secret)(\s*[:=]\s*)["']?[^"',\s]+["']?/gi, "$1[redacted]")
+  const normalizedContentType = contentType?.toLowerCase() ?? "";
+  const firstLine = body.split(/\r?\n/, 1)[0] ?? "";
+  if (
+    normalizedContentType.includes("text/csv")
+    || normalizedContentType.includes("application/csv")
+    || (normalizedContentType.includes("text/plain") && firstLine.includes(",") && body.includes("\n"))
+  ) return "[redacted CSV response]";
+  return body.slice(0, 300)
+    .replace(/(?:api[-_ ]?key|authorization|password|cookie|secret|token)(\s*[:=]\s*)["']?[^"',\s}\]]+["']?/gi, "$1[redacted]")
+    .replace(/\bbearer\s+[A-Za-z0-9._~-]+\b/gi, "Bearer [redacted]")
     .replace(/[\u0000-\u001f\u007f]/g, " ");
 }
 
@@ -48,17 +55,19 @@ export function runInference(csv, requestId = "unknown") {
       const elapsed_ms = Math.round(performance.now() - startedAt);
       let body;
       let responseText;
+      let responseBodyLength = 0;
+      const contentType = response.headers.get("content-type") ?? "unknown";
       try {
         responseText = await response.text();
+        responseBodyLength = Buffer.byteLength(responseText, "utf8");
         body = JSON.parse(responseText);
       } catch (error) {
-        const contentType = response.headers.get("content-type") ?? "unknown";
         log("error", "inference_invalid_response", {
           request_id: requestId,
           status: response.status,
           status_text: response.statusText,
           content_type: contentType,
-          response_body_length: responseText?.length ?? 0,
+          response_body_length: responseBodyLength,
           response_body_preview: typeof responseText === "string"
             ? sanitizeResponsePreview(responseText, contentType)
             : "[unavailable]",
