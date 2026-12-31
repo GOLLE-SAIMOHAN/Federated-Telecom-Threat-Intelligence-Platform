@@ -1,0 +1,8 @@
+{
+  "operator_id": "operator_b",
+  "name": "Operator B",
+  "region": "north-america-west",
+  "data_partition_id": "iid_operator_b",
+  "backend_url": "http://localhost:3000",
+  "api_key_env": "OPERATOR_B_API_KEY"
+}

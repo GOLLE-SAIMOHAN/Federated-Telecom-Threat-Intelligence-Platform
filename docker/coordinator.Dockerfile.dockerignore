@@ -1,0 +1,8 @@
+**
+!federated-server/
+!federated-server/requirements.txt
+!federated-server/src/
+!federated-server/src/coordinator.py
+!ml/
+!ml/federated/
+!ml/federated/simulation.py
