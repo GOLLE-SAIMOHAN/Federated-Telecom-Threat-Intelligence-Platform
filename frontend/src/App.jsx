@@ -15,9 +15,14 @@ const iconPaths = {
   globe: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Zm-9-10h18M12 2a15 15 0 0 1 0 20m0-20a15 15 0 0 0 0 20",
   lock: "M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4",
   logout: "M10 17l5-5-5-5m5 5H3m9-9h7a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-7",
+  menu: "M4 6h16M4 12h16M4 18h16",
+  clock: "M12 8v4l3 2m6-2a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
+  mesh: "M12 3v5m0 8v5M3 12h5m8 0h5M5.6 5.6l3.5 3.5m5.8 5.8 3.5 3.5m0-12.8-3.5 3.5m-5.8 5.8-3.5 3.5",
   refresh: "M20 7v5h-5M4 17v-5h5m11-1a8 8 0 0 0-14.5-4L4 7m0 5a8 8 0 0 0 14.5 4L20 17",
   shield: "M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11Z",
   signal: "M2 12h4l3-9 6 18 3-9h4",
+  sun: "M12 3v2m0 14v2m9-9h-2M5 12H3m15.36-6.36-1.42 1.42M7.06 16.94l-1.42 1.42m12.72 0-1.42-1.42M7.06 7.06 5.64 5.64M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z",
+  moon: "M20.9 13A8.5 8.5 0 0 1 11 3.1 8.5 8.5 0 1 0 20.9 13Z",
 };
 
 function Icon({ name, size = 18 }) {
@@ -35,6 +40,26 @@ function Icon({ name, size = 18 }) {
     >
       <path d={iconPaths[name]} />
     </svg>
+  );
+}
+
+function BrandEmblem({ size = 32 }) {
+  return (
+    <svg className="brand-emblem" width={size} height={size} viewBox="0 0 40 40" fill="none" aria-hidden="true">
+      <rect x="1" y="1" width="38" height="38" rx="11" />
+      <path d="M7 21h6l3.2-8 6.3 15 3.2-9H33" />
+      <circle cx="29.5" cy="19" r="1.5" />
+    </svg>
+  );
+}
+
+function ThemeToggle({ theme, onToggle }) {
+  const nextTheme = theme === "dark" ? "light" : "dark";
+  return (
+    <button className="theme-toggle" type="button" onClick={onToggle} aria-label={`Switch to ${nextTheme} mode`} title={`Switch to ${nextTheme} mode`}>
+      <Icon name={theme === "dark" ? "sun" : "moon"} size={16} />
+      <span>{theme === "dark" ? "Light" : "Dark"}</span>
+    </button>
   );
 }
 
@@ -71,15 +96,28 @@ async function fetchJson(path, { token, onUnauthorized, ...options } = {}) {
 
 function AuthGate() {
   const [session, setSession] = useState(null);
+  const [theme, setTheme] = useState(() => {
+    const savedTheme = localStorage.getItem("fti-theme");
+    return savedTheme === "light" ? "light" : "dark";
+  });
   const logout = useCallback(() => setSession(null), []);
 
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem("fti-theme", theme);
+  }, [theme]);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((current) => current === "dark" ? "light" : "dark");
+  }, []);
+
   if (!session) {
-    return <LoginScreen onLogin={setSession} />;
+    return <LoginScreen onLogin={setSession} theme={theme} onToggleTheme={toggleTheme} />;
   }
-  return <Dashboard token={session.token} role={session.role} onLogout={logout} />;
+  return <Dashboard token={session.token} role={session.role} onLogout={logout} theme={theme} onToggleTheme={toggleTheme} />;
 }
 
-function LoginScreen({ onLogin }) {
+function LoginScreen({ onLogin, theme, onToggleTheme }) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -117,61 +155,65 @@ function LoginScreen({ onLogin }) {
   }
 
   return (
-    <main className="login-shell">
-      <div className="login-glow login-glow-one" />
-      <div className="login-glow login-glow-two" />
-      <section className="login-card">
-        <div className="login-brand">
-          <span className="brand-mark"><Icon name="signal" size={23} /></span>
-          <span className="brand-caption">FEDERATED TELECOM / SOC</span>
-        </div>
-        <p className="eyebrow">Zero-trust access</p>
-        <h1>Sign in to the<br /><span>threat intelligence platform</span></h1>
-        <p className="login-intro">Review federated signals, triage alerts, and inspect STIX indicators across your operator network.</p>
-
-        <form className="login-form" onSubmit={handleSubmit}>
-          <label htmlFor="login-username">Email or username</label>
-          <input
-            id="login-username"
-            autoComplete="username"
-            autoFocus
-            value={username}
-            onChange={(event) => setUsername(event.target.value)}
-            placeholder="analyst@operator.net"
-          />
-          <label htmlFor="login-password">Password</label>
-          <input
-            id="login-password"
-            type="password"
-            autoComplete="current-password"
-            value={password}
-            onChange={(event) => setPassword(event.target.value)}
-            placeholder="Enter your password"
-          />
-          {error && <p className="form-error" role="alert">{error}</p>}
-          <button className="button button-primary login-submit" type="submit" disabled={busy}>
-            {busy ? <span className="spinner" /> : <Icon name="lock" size={17} />}
-            {busy ? "Authenticating" : "Sign in to SOC"}
-            {!busy && <Icon name="arrow" size={17} />}
-          </button>
-        </form>
-        <div className="login-footnote">
-          <span className="secure-dot" />
-          <span>Protected with short-lived bearer sessions</span>
-        </div>
-      </section>
-      <div className="login-aside">
-        <div className="orbit orbit-large" /><div className="orbit orbit-small" />
-        <div className="login-aside-copy">
-          <span className="eyebrow">Collaborative defense</span>
-          <h2>One signal.<br />Four operators.<br /><span>A stronger network.</span></h2>
-          <p>Federated learning turns distributed telecom telemetry into shared threat intelligence without centralizing raw records.</p>
-        </div>
-        <div className="aside-stats">
-          <div><strong>04</strong><span>operator clients</span></div>
-          <div><strong>5G</strong><span>network focus</span></div>
-          <div><strong>STIX</strong><span>open intelligence</span></div>
-        </div>
+    <main className="login-page">
+      <header className="login-utility">
+        <a className="brand-lockup" href="#signin" aria-label="Federated Telecom Intelligence sign in">
+          <BrandEmblem size={38} />
+          <span><strong>FTI</strong><small>THREAT INTELLIGENCE</small></span>
+        </a>
+        <ThemeToggle theme={theme} onToggle={onToggleTheme} />
+      </header>
+      <div className="login-layout">
+        <section className="login-card" id="signin">
+          <div className="login-heading">
+            <span className="eyebrow"><span className="status-dot operational" /> Zero-trust access</span>
+            <h1>Secure sign in</h1>
+            <p className="login-intro">Authenticate with your SOC credentials to access federated telemetry, alert triage, and shared threat intelligence.</p>
+          </div>
+          <form className="login-form" onSubmit={handleSubmit}>
+            <label htmlFor="login-username">Email or username</label>
+            <input
+              id="login-username"
+              autoComplete="username"
+              autoFocus
+              value={username}
+              onChange={(event) => setUsername(event.target.value)}
+              placeholder="analyst@operator.net"
+            />
+            <label htmlFor="login-password">Password</label>
+            <input
+              id="login-password"
+              type="password"
+              autoComplete="current-password"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              placeholder="Enter your password"
+            />
+            {error && <p className="form-error" role="alert">{error}</p>}
+            <button className="button button-primary login-submit" type="submit" disabled={busy}>
+              {busy ? <span className="spinner" /> : <Icon name="lock" size={17} />}
+              {busy ? "Authenticating" : "Continue securely"}
+              {!busy && <Icon name="arrow" size={17} />}
+            </button>
+          </form>
+          <div className="login-footnote">
+            <Icon name="shield" size={15} />
+            <span>Short-lived bearer session · Role verified by the backend</span>
+          </div>
+        </section>
+        <aside className="login-aside">
+          <div className="login-aside-copy">
+            <span className="section-kicker">FEDERATED DEFENSE OPERATIONS</span>
+            <h2>One signal.<br />Four operators.<br /><span>A stronger network.</span></h2>
+            <p>Coordinate trusted threat response while keeping raw operator telemetry local.</p>
+          </div>
+          <OperatorMesh operators={[]} compact />
+          <div className="aside-stats">
+            <div><strong>04</strong><span>operator nodes</span></div>
+            <div><strong>5G</strong><span>network focus</span></div>
+            <div><strong>STIX 2.1</strong><span>open exchange</span></div>
+          </div>
+        </aside>
       </div>
     </main>
   );
@@ -229,7 +271,7 @@ function useBackendHealth() {
   return health;
 }
 
-function Dashboard({ token, role, onLogout }) {
+function Dashboard({ token, role, onLogout, theme, onToggleTheme }) {
   const health = useBackendHealth();
   const [snapshot, setSnapshot] = useState({
     system: null,
@@ -244,6 +286,9 @@ function Dashboard({ token, role, onLogout }) {
   const [refreshing, setRefreshing] = useState(false);
   const [generatedAlerts, setGeneratedAlerts] = useState([]);
   const [generatedIndicators, setGeneratedIndicators] = useState([]);
+  const [activeView, setActiveView] = useState("overview");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [selectedAlertId, setSelectedAlertId] = useState("");
 
   const api = useCallback(async (path, options = {}) => fetchJson(path, {
     ...options,
@@ -364,97 +409,138 @@ function Dashboard({ token, role, onLogout }) {
   );
   const roundCount = snapshot.system?.federated?.rounds ??
     snapshot.experiments?.federated?.iid?.configuration?.rounds;
+  const operatorCards = useMemo(
+    () => buildOperatorCards(snapshot, operators),
+    [snapshot, operators],
+  );
+  const activeViewTitle = {
+    overview: "Command overview",
+    analyzer: "Threat analyzer",
+    triage: "Alert triage & verification",
+    stix: "STIX 2.1 exchange",
+    network: "Federated network",
+    audit: "Audit trail",
+  }[activeView];
+  const navigation = [
+    { id: "overview", label: "Command overview", icon: "globe" },
+    { id: "analyzer", label: "Threat analyzer", icon: "signal" },
+    { id: "triage", label: "Alert triage", icon: "alert", count: alerts.length },
+    { id: "stix", label: "STIX 2.1 exchange", icon: "shield" },
+    { id: "network", label: "Federated network", icon: "mesh" },
+    { id: "audit", label: "Audit trail", icon: "clock" },
+  ];
+
+  function openAlert(alertId) {
+    setSelectedAlertId(alertId);
+    setActiveView("triage");
+  }
 
   return (
-    <div className="dashboard-shell">
+    <div className={`dashboard-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
       <aside className="sidebar">
-        <a className="sidebar-brand" href="#overview" aria-label="Federated Telecom SOC home">
-          <span className="brand-mark"><Icon name="signal" size={22} /></span>
-          <span><strong>FTI</strong><small>THREAT INTEL</small></span>
-        </a>
+        <div className="sidebar-head">
+          <a className="brand-lockup" href="#workspace" aria-label="Federated Telecom Intelligence">
+            <BrandEmblem />
+            <span className="brand-copy"><strong>FTI</strong><small>SECURITY OPERATIONS</small></span>
+          </a>
+          <button className="sidebar-collapse" type="button" onClick={() => setSidebarCollapsed((value) => !value)} aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}>
+            <Icon name="menu" size={17} />
+          </button>
+        </div>
         <div className="sidebar-label">WORKSPACE</div>
         <nav className="side-nav" aria-label="Dashboard sections">
-          <a className="side-link active" href="#overview"><span className="nav-icon"><Icon name="globe" /></span>Overview</a>
-          <a className="side-link" href="#analyzer"><span className="nav-icon"><Icon name="signal" /></span>Threat analyzer</a>
-          <a className="side-link" href="#alerts"><span className="nav-icon"><Icon name="alert" /></span>Alert triage<span className="nav-count">{alerts.length}</span></a>
-          <a className="side-link" href="#indicators"><span className="nav-icon"><Icon name="shield" /></span>STIX indicators</a>
+          {navigation.map((item) => (
+            <button
+              className={`side-link ${activeView === item.id ? "active" : ""}`}
+              type="button"
+              key={item.id}
+              onClick={() => setActiveView(item.id)}
+              aria-current={activeView === item.id ? "page" : undefined}
+              title={sidebarCollapsed ? item.label : undefined}
+            >
+              <span className="nav-icon"><Icon name={item.icon} /></span>
+              <span className="nav-text">{item.label}</span>
+              {item.count > 0 && <span className="nav-count">{item.count}</span>}
+            </button>
+          ))}
         </nav>
         <div className="sidebar-spacer" />
-        <div className="sidebar-network">
-          <div className={`network-mark ${health.state}`}><Icon name="signal" size={18} /></div>
-          <div><strong>Federated network</strong><span>{operators.length || "—"} operator clients</span></div>
-          <span className={`tiny-dot ${health.state}`} />
+        <button className="sidebar-operator" type="button" onClick={() => setActiveView("network")}>
+          <span className={`status-dot ${health.state === "online" ? "operational" : "warning"}`} />
+          <span><strong>Federated network</strong><small>{operators.length || "—"} operators · {health.state === "online" ? "connected" : health.state}</small></span>
+          <Icon name="arrow" size={14} />
+        </button>
+        <div className="sidebar-session">
+          <span className="role-avatar">{String(role).slice(0, 1).toUpperCase()}</span>
+          <span className="session-copy"><strong>{String(role).toUpperCase()}</strong><small>Authenticated session</small></span>
+          <button className="sidebar-logout" type="button" onClick={onLogout} aria-label="Sign out" title="Sign out"><Icon name="logout" size={16} /></button>
         </div>
-        <div className="sidebar-version">SOC CONSOLE <span>v1.0</span></div>
       </aside>
 
       <main className="main-content">
         <header className="top-header">
-          <div className="mobile-brand"><span className="brand-mark"><Icon name="signal" size={18} /></span><strong>FTI SOC</strong></div>
-          <div className={`health-status ${health.state}`} title={health.checkedAt ? `Last checked ${health.checkedAt.toLocaleTimeString()}` : health.message}>
-            <span className="health-light" />
-            <span className="health-label">{health.state === "online" ? "Backend online" : health.state === "checking" ? "Checking backend" : "Backend reconnecting"}</span>
-            <span className="health-detail">{health.message}</span>
+          <div className="top-context">
+            <div className="mobile-brand"><BrandEmblem size={30} /><strong>FTI</strong></div>
+            <div className={`health-status ${health.state}`}>
+              <span className="health-light" />
+              <span className="health-label">{health.state === "online" ? "Backend operational" : health.state === "checking" ? "Checking backend" : "Backend reconnecting"}</span>
+              <span className="health-detail">{health.checkedAt ? `Updated ${health.checkedAt.toLocaleTimeString()}` : health.message}</span>
+            </div>
           </div>
-          <div className="user-tools">
+          <div className="top-actions">
             <span className="environment-pill"><span /> LIVE API</span>
-            <span className="role-badge">{String(role).toUpperCase()}</span>
+            <span className={`role-badge role-${role}`}>{String(role).toUpperCase()}</span>
+            <button className="button button-secondary refresh-button" onClick={loadDashboard} disabled={refreshing}>
+              <Icon name="refresh" size={15} />{refreshing ? "Refreshing" : "Refresh data"}
+            </button>
+            <ThemeToggle theme={theme} onToggle={onToggleTheme} />
             <button className="icon-button logout-button" onClick={onLogout} title="Log out" aria-label="Log out">
-              <Icon name="logout" size={17} /><span>Logout</span>
+              <Icon name="logout" size={16} /><span>Logout</span>
             </button>
           </div>
         </header>
 
-        <div className="page-wrap">
-          <section className="page-heading" id="overview">
+        <div className="page-wrap" id="workspace">
+          <section className="page-heading">
             <div>
-              <div className="eyebrow"><span className="live-pulse" /> SECURITY OPERATIONS CENTER</div>
-              <h1>Federated Telecom Threat<br className="desktop-break" /> Intelligence Platform</h1>
-              <p>Cross-operator threat visibility, backed by federated signals and actionable intelligence.</p>
+              <div className="eyebrow"><span className="live-pulse" /> SECURITY OPERATIONS CENTER <span className="heading-separator">/</span> {activeViewTitle}</div>
+              <h1>{activeViewTitle}</h1>
+              <p>{getViewSubtitle(activeView)}</p>
             </div>
-            <button className="button button-secondary refresh-button" onClick={loadDashboard} disabled={refreshing}>
-              <Icon name="refresh" size={16} />{refreshing ? "Refreshing" : "Refresh data"}
-            </button>
           </section>
 
-          <section className="kpi-grid" aria-label="Platform overview">
-            <KpiCard
-              icon="globe"
-              label="Active operators"
-              value={loading && !operators.length ? "—" : String(operators.length).padStart(2, "0")}
-              detail={operators.length ? operators.map(operatorCode).join("  ·  ") : "Waiting for operator data"}
-              tone="mint"
+          {activeView === "overview" && (
+            <CommandOverview
+              loading={loading}
+              operators={operators}
+              operatorCards={operatorCards}
+              alerts={alerts}
+              events={historicalEvents}
+              totalAlerts={totalAlerts}
+              indicators={indicators}
+              roundCount={roundCount}
+              experiments={snapshot.experiments}
+              onNetwork={() => setActiveView("network")}
+              onOpenAlert={openAlert}
             />
-            <KpiCard
-              icon="alert"
-              label="Total alerts"
-              value={loading ? "—" : totalAlerts.toLocaleString()}
-              detail={`${historicalEvents.length} threat events in current feed`}
-              tone="amber"
-            />
-            <KpiCard
-              icon="shield"
-              label="Active STIX indicators"
-              value={loading && !indicators.length ? "—" : indicators.length.toLocaleString()}
-              detail="STIX 2.1 intelligence objects"
-              tone="blue"
-            />
-            <KpiCard
-              icon="signal"
-              label="Global model round"
-              value={roundCount ? `R${roundCount}` : "—"}
-              detail={snapshot.experiments?.federated?.iid ? "Federated model report available" : "Awaiting model report"}
-              tone="violet"
-            />
-          </section>
-
-          <div className="section-heading">
-            <div><span className="section-kicker">LIVE OPERATIONS</span><h2>Threat response workspace</h2></div>
-            <span className={`sync-label ${health.state}`}><span className="tiny-dot" />{health.state === "online" ? "Connected to backend" : health.message}</span>
-          </div>
-
-          <div className="workspace-grid">
+          )}
+          {activeView === "analyzer" && (
             <ThreatAnalyzer api={api} onResult={addAnalysisResult} />
+          )}
+          {activeView === "triage" && (
+            <AlertTriage
+              alerts={alerts}
+              events={historicalEvents}
+              alertError={panelErrors.alerts}
+              threatError={panelErrors.threats}
+              role={role}
+              selectedAlertId={selectedAlertId}
+              onSelectAlert={setSelectedAlertId}
+              onTriage={triageAlert}
+              onVerify={verifyAlert}
+            />
+          )}
+          {activeView === "stix" && (
             <StixFeed
               objects={stixObjects}
               alerts={alerts}
@@ -462,27 +548,376 @@ function Dashboard({ token, role, onLogout }) {
               onRefresh={loadDashboard}
               refreshing={refreshing}
             />
-          </div>
-
-          <AlertTriage
-            alerts={alerts}
-            events={historicalEvents}
-            total={totalAlerts}
-            alertError={panelErrors.alerts}
-            threatError={panelErrors.threats}
-            role={role}
-            onTriage={triageAlert}
-            onVerify={verifyAlert}
-          />
+          )}
+          {activeView === "network" && (
+            <FederatedNetwork
+              operators={operatorCards}
+              roundCount={roundCount}
+              experiments={snapshot.experiments}
+            />
+          )}
+          {activeView === "audit" && <AuditTrail alerts={alerts} />}
 
           <footer className="page-footer">
-            <span><span className="footer-mark" /> FEDERATED TELECOM THREAT INTELLIGENCE</span>
-            <span>Intelligence stays actionable. Raw operator data stays local.</span>
+            <span><BrandEmblem size={18} /> FEDERATED TELECOM THREAT INTELLIGENCE</span>
+            <span>Zero-trust access · Operator data remains isolated</span>
           </footer>
         </div>
       </main>
     </div>
   );
+}
+
+function getViewSubtitle(view) {
+  return {
+    overview: "Live platform posture, federated connectivity, and priority response actions.",
+    analyzer: "Score a signal, preserve analyst context, and create a signed STIX indicator.",
+    triage: "Review alert evidence and complete maker-checker resolution workflows.",
+    stix: "Inspect, verify, copy, and export shared STIX 2.1 intelligence.",
+    network: "Operator participation, API-key isolation, and federated model status.",
+    audit: "Chronological resolution and verification history from persisted alerts.",
+  }[view];
+}
+
+function CommandOverview({
+  loading,
+  operators,
+  operatorCards,
+  alerts,
+  events,
+  totalAlerts,
+  indicators,
+  roundCount,
+  experiments,
+  onNetwork,
+  onOpenAlert,
+}) {
+  return (
+    <div className="view-stack">
+      <section className="kpi-grid" aria-label="Platform overview">
+        <KpiCard icon="globe" label="Active operators" value={loading && !operators.length ? "—" : String(operators.length).padStart(2, "0")} detail={operators.length ? operators.map(operatorCode).join("  ·  ") : "Waiting for operator data"} tone="mint" />
+        <KpiCard icon="alert" label="Total alerts" value={loading ? "—" : totalAlerts.toLocaleString()} detail={`${events.length} threat events in current feed`} tone="amber" />
+        <KpiCard icon="shield" label="Active STIX indicators" value={loading && !indicators.length ? "—" : indicators.length.toLocaleString()} detail="Indicator objects in STIX 2.1 feed" tone="blue" />
+        <KpiCard icon="signal" label="Global model round" value={roundCount ? `R${roundCount}` : "—"} detail={roundCount ? "Federated model metadata" : "Awaiting model metadata"} tone="violet" />
+      </section>
+
+      <div className="overview-grid">
+        <section className="panel graph-panel mesh-panel">
+          <PanelHeading kicker="FEDERATED TOPOLOGY" title="Operator mesh" action={<button className="text-action" type="button" onClick={onNetwork}>Network details <Icon name="arrow" size={14} /></button>} />
+          <OperatorMesh operators={operatorCards} onSelect={onNetwork} />
+        </section>
+        <section className="panel graph-panel">
+          <PanelHeading kicker="MODEL PERFORMANCE" title="FedAvg convergence" />
+          <FedAvgChart experiments={experiments} roundCount={roundCount} />
+        </section>
+        <section className="panel graph-panel">
+          <PanelHeading kicker="LIVE SOC QUEUE" title="Attack telemetry" />
+          <AttackTelemetry alerts={alerts} events={events} />
+        </section>
+        <section className="panel graph-panel priority-panel">
+          <PanelHeading
+            kicker="REQUIRES ATTENTION"
+            title="Priority action queue"
+            action={<button className="text-action" type="button" onClick={() => onOpenAlert(alerts[0]?.alert_id)}>Open triage <Icon name="arrow" size={14} /></button>}
+          />
+          <PriorityQueue alerts={alerts} onOpenAlert={onOpenAlert} />
+        </section>
+      </div>
+    </div>
+  );
+}
+
+function PanelHeading({ kicker, title, action }) {
+  return (
+    <div className="panel-heading">
+      <div><span className="section-kicker">{kicker}</span><h2>{title}</h2></div>
+      {action}
+    </div>
+  );
+}
+
+function OperatorMesh({ operators, compact = false, onSelect }) {
+  const nodes = operators.length
+    ? operators.slice(0, 4)
+    : ["A", "B", "C", "D"].map((letter) => ({
+      code: `OP-${letter}`,
+      label: `Operator ${letter}`,
+      state: "awaiting metadata",
+      available: false,
+    }));
+  const positions = [
+    { x: 116, y: 59 },
+    { x: 484, y: 59 },
+    { x: 116, y: 222 },
+    { x: 484, y: 222 },
+  ];
+  const center = { x: 300, y: 140 };
+
+  return (
+    <div className={`mesh-visual ${compact ? "mesh-compact" : ""}`}>
+      <svg viewBox="0 0 600 282" role="img" aria-label="Federated operator mesh with a central coordinator">
+        <defs>
+          <marker id="mesh-arrow" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+            <path d="M0 0L6 3L0 6" className="mesh-arrowhead" />
+          </marker>
+        </defs>
+        {nodes.map((node, index) => (
+          <line
+            key={`link-${node.code}`}
+            x1={positions[index].x}
+            y1={positions[index].y}
+            x2={center.x + (positions[index].x < center.x ? -62 : 62)}
+            y2={center.y + (positions[index].y < center.y ? -15 : 15)}
+            className={`mesh-link ${node.available ? "is-live" : ""}`}
+            markerEnd="url(#mesh-arrow)"
+          />
+        ))}
+        <g className="mesh-center">
+          <circle cx={center.x} cy={center.y} r="51" />
+          <circle cx={center.x} cy={center.y} r="38" className="mesh-center-inner" />
+          <text x={center.x} y={center.y - 2} textAnchor="middle">FTI</text>
+          <text x={center.x} y={center.y + 14} textAnchor="middle" className="mesh-sub-label">COORDINATOR</text>
+        </g>
+        {nodes.map((node, index) => (
+          <g
+            className={`mesh-node ${node.available ? "is-live" : ""}`}
+            key={node.code}
+            role={onSelect ? "button" : undefined}
+            tabIndex={onSelect ? 0 : undefined}
+            onClick={onSelect}
+            onKeyDown={(event) => {
+              if (onSelect && (event.key === "Enter" || event.key === " ")) onSelect();
+            }}
+          >
+            <rect x={positions[index].x - 53} y={positions[index].y - 25} width="106" height="50" rx="10" />
+            <circle cx={positions[index].x - 35} cy={positions[index].y} r="4" />
+            <text x={positions[index].x + 4} y={positions[index].y - 2} textAnchor="middle">{node.code}</text>
+            {!compact && <text x={positions[index].x + 4} y={positions[index].y + 12} textAnchor="middle" className="mesh-sub-label">{node.state}</text>}
+          </g>
+        ))}
+      </svg>
+      {!compact && <div className="mesh-caption"><span className="legend-dot" /> Live operator metadata <span className="legend-dot muted-dot" /> Awaiting operator metadata</div>}
+    </div>
+  );
+}
+
+function FedAvgChart({ experiments, roundCount }) {
+  const iid = experiments?.federated?.iid;
+  const history = iid?.round_history ?? iid?.rounds_history ?? iid?.history ?? iid?.metrics_history;
+  const liveValues = Array.isArray(history)
+    ? history.map((point) => Number(
+      typeof point === "number"
+        ? point
+        : point?.accuracy ?? point?.global_accuracy ?? point?.validation_accuracy,
+    )).filter(Number.isFinite)
+    : [];
+  const hasHistory = liveValues.length > 1;
+  const values = hasHistory ? liveValues : [0.28, 0.42, 0.38, 0.57, 0.61, 0.73, 0.69, 0.84];
+  const max = Math.max(...values, 1);
+  const min = Math.min(...values, 0);
+  const points = values.map((value, index) => ({
+    x: 42 + (index / Math.max(values.length - 1, 1)) * 516,
+    y: 158 - ((value - min) / Math.max(max - min, 0.01)) * 106,
+  }));
+  const line = points.map((point) => `${point.x},${point.y}`).join(" ");
+  const area = `42,170 ${line} 558,170`;
+
+  return (
+    <div className="chart-wrap">
+      <div className="chart-meta"><span>GLOBAL ACCURACY</span><strong>{hasHistory ? `${Math.round(values.at(-1) * (values.at(-1) <= 1 ? 100 : 1))}%` : "—"}</strong></div>
+      <svg className="chart-svg" viewBox="0 0 600 206" role="img" aria-label="FedAvg convergence chart">
+        {[48, 87, 126, 165].map((y) => <line key={y} x1="42" y1={y} x2="558" y2={y} className="chart-gridline" />)}
+        <polygon points={area} className="chart-area" />
+        <polyline points={line} className="chart-line" />
+        {points.map((point, index) => <circle key={index} cx={point.x} cy={point.y} r="3" className="chart-point" />)}
+        <text x="42" y="192" className="chart-axis">{hasHistory ? "R1" : "Baseline"}</text>
+        <text x="558" y="192" textAnchor="end" className="chart-axis">{hasHistory ? `R${roundCount ?? values.length}` : "Illustrative"}</text>
+      </svg>
+      <p className={`chart-note ${hasHistory ? "live-note" : ""}`}>
+        {hasHistory ? "Live per-round history from backend metadata." : "Illustrative baseline metrics — no per-round history supplied by backend."}
+      </p>
+    </div>
+  );
+}
+
+function AttackTelemetry({ alerts, events }) {
+  const severities = ["critical", "high", "medium", "low"];
+  const categories = new Map();
+  [...alerts, ...events].forEach((item) => {
+    const name = item.threat_type ?? item.attack_type ?? "Unclassified";
+    const severity = String(item.severity ?? "unknown").toLowerCase();
+    const values = categories.get(name) ?? Object.fromEntries(severities.map((key) => [key, 0]));
+    if (severities.includes(severity)) values[severity] += 1;
+    categories.set(name, values);
+  });
+  const rows = [...categories.entries()].slice(0, 5);
+  const peak = Math.max(1, ...rows.map(([, values]) => severities.reduce((sum, severity) => sum + values[severity], 0)));
+
+  if (!rows.length) return <div className="chart-empty">No alert or threat-feed telemetry is available yet.</div>;
+  return (
+    <div className="telemetry-chart">
+      <svg viewBox={`0 0 650 ${rows.length * 43 + 16}`} role="img" aria-label="Attack telemetry stacked bars by threat type">
+        {rows.map(([name, values], rowIndex) => {
+          const y = rowIndex * 43 + 10;
+          let x = 170;
+          const segments = severities.map((severity) => {
+            const width = values[severity] / peak * 395;
+            const segment = { severity, x, width };
+            x += width;
+            return segment;
+          });
+          return (
+            <g key={name}>
+              <text x="0" y={y + 14} className="telemetry-label">{name.replaceAll("_", " ")}</text>
+              {segments.map(({ severity, x: left, width }) => width > 0 && (
+                <rect key={severity} x={left} y={y} width={Math.max(width, 2)} height="20" rx="3" className={`telemetry-segment ${severity}`} />
+              ))}
+              <text x="580" y={y + 14} textAnchor="end" className="telemetry-total">
+                {severities.reduce((sum, severity) => sum + values[severity], 0)}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+      <div className="chart-legend">{severities.map((severity) => <span key={severity}><i className={`legend-square ${severity}`} />{severity}</span>)}</div>
+    </div>
+  );
+}
+
+function PriorityQueue({ alerts, onOpenAlert }) {
+  const priority = { pending_verification: 0, new: 1, open: 1, acknowledged: 2, resolved: 3, false_positive: 4 };
+  const items = [...alerts]
+    .sort((left, right) =>
+      (priority[left.status] ?? 5) - (priority[right.status] ?? 5) ||
+      Number(right.risk_score ?? 0) - Number(left.risk_score ?? 0))
+    .filter((alert) => !["resolved", "false_positive"].includes(alert.status))
+    .slice(0, 4);
+
+  if (!items.length) return <div className="chart-empty">No open alerts require immediate action.</div>;
+  return (
+    <div className="priority-list">
+      {items.map((alert) => (
+        <button className="priority-item" key={alert.alert_id} type="button" onClick={() => onOpenAlert(alert.alert_id)}>
+          <span className={`priority-risk ${String(alert.severity ?? "unknown").toLowerCase()}`}>{alert.risk_score ?? "—"}</span>
+          <span className="priority-copy"><strong>{alert.threat_type} <span>·</span> {alert.target}</strong><small>{alert.source_ip} · {String(alert.status ?? "new").replaceAll("_", " ")}</small></span>
+          <Icon name="arrow" size={15} />
+        </button>
+      ))}
+      <button className="queue-link" type="button" onClick={() => onOpenAlert(items[0]?.alert_id)}>View all alerts <Icon name="arrow" size={14} /></button>
+    </div>
+  );
+}
+
+function FederatedNetwork({ operators, roundCount, experiments }) {
+  return (
+    <div className="view-stack">
+      <section className="operator-grid">
+        {operators.map((operator) => (
+          <article className="panel operator-card" key={operator.code}>
+            <div className="operator-card-head">
+              <BrandEmblem size={34} />
+              <span className={`operator-status ${operator.available ? "operational" : "waiting"}`}>{operator.available ? "Metadata received" : "Awaiting metadata"}</span>
+            </div>
+            <p className="section-kicker">{operator.code}</p>
+            <h2>{operator.label}</h2>
+            <div className="operator-stat"><span>Threat events reported</span><strong>{operator.eventCount ?? "—"}</strong></div>
+            <div className="operator-stat"><span>Observed attack types</span><strong>{operator.attackTypes?.length ?? "—"}</strong></div>
+            <div className="isolation-note"><Icon name="lock" size={14} /><span>Operator API keys are validated independently; credentials are never shared in this view.</span></div>
+          </article>
+        ))}
+      </section>
+      <section className="panel graph-panel network-convergence">
+        <PanelHeading kicker="FEDERATED MODEL" title={`Global round ${roundCount ? `R${roundCount}` : "—"}`} />
+        <FedAvgChart experiments={experiments} roundCount={roundCount} />
+      </section>
+    </div>
+  );
+}
+
+function AuditTrail({ alerts }) {
+  const rows = alerts.flatMap((alert) => {
+    const entries = [{
+      alert,
+      action: "Alert created",
+      actor: "Analyzer",
+      timestamp: alert.created_at,
+      status: alert.status ?? "new",
+    }];
+    if (alert.resolution?.submittedAt) {
+      entries.push({
+        alert,
+        action: "Resolution proof submitted",
+        actor: alert.resolution.submittedBy ?? "Analyst",
+        timestamp: alert.resolution.submittedAt,
+        status: alert.status,
+      });
+    }
+    if (alert.resolution?.verifiedAt) {
+      entries.push({
+        alert,
+        action: alert.status === "acknowledged" ? "Resolution rejected" : "Resolution verified",
+        actor: alert.resolution.verifiedBy ?? "Admin",
+        timestamp: alert.resolution.verifiedAt,
+        status: alert.status,
+      });
+    } else if (alert.updated_at && alert.status !== "new") {
+      entries.push({
+        alert,
+        action: `Status changed to ${String(alert.status).replaceAll("_", " ")}`,
+        actor: "SOC operator",
+        timestamp: alert.updated_at,
+        status: alert.status,
+      });
+    }
+    return entries;
+  }).sort((left, right) => new Date(right.timestamp).getTime() - new Date(left.timestamp).getTime());
+
+  return (
+    <section className="panel audit-panel">
+      <PanelHeading kicker="CONTROL EVIDENCE" title="Alert lifecycle audit" />
+      {!rows.length ? (
+        <div className="empty-state"><Icon name="clock" size={20} /><strong>No alert lifecycle records yet</strong><span>Persisted alert and verification activity will appear here.</span></div>
+      ) : (
+        <div className="table-scroll">
+          <table className="data-table audit-table">
+            <thead><tr><th>Time</th><th>Action</th><th>Actor</th><th>Alert</th><th>Status</th><th>Evidence / STIX linkage</th></tr></thead>
+            <tbody>
+              {rows.map((row, index) => (
+                <tr key={`${row.alert.alert_id}-${row.action}-${index}`}>
+                  <td className="mono">{row.timestamp ? new Date(row.timestamp).toLocaleString() : "—"}</td>
+                  <td>{row.action}</td>
+                  <td>{row.actor}</td>
+                  <td className="mono">{row.alert.alert_id}</td>
+                  <td><StatusBadge status={row.status} /></td>
+                  <td className="audit-evidence">{row.alert.resolution?.evidenceRef ?? "—"}{row.alert.stix_indicator_id && <small>{row.alert.stix_indicator_id}</small>}{row.alert.resolution?.verificationNote && <small>{row.alert.resolution.verificationNote}</small>}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function buildOperatorCards(snapshot, names) {
+  const records = snapshot.operators?.operators ?? [];
+  return ["A", "B", "C", "D"].map((letter, index) => {
+    const code = `OP-${letter}`;
+    const name = names.find((operator, operatorIndex) => operatorCode(operator, operatorIndex) === code);
+    const record = records.find((operator, operatorIndex) => {
+      const recordName = operator?.name ?? operator?.operator ?? operator?.id ?? operator;
+      return operatorCode(recordName, operatorIndex) === code;
+    });
+    return {
+      code,
+      label: name ?? record?.name ?? record?.operator ?? `Operator ${letter}`,
+      available: Boolean(name || record),
+      state: record?.status ?? (record?.event_count ? "telemetry present" : name || record ? "registered" : "awaiting metadata"),
+      eventCount: record?.event_count,
+      attackTypes: record?.attack_types ?? [],
+    };
+  });
 }
 
 function getOperatorNames(snapshot) {
@@ -558,7 +993,15 @@ function ThreatAnalyzer({ api, onResult }) {
     }
   }
 
+  const previewRisk = {
+    ddos: 82,
+    sms_phishing: 76,
+    botnet: 88,
+    signal_spoofing: 55,
+  }[form.threat_type] ?? 50;
+
   return (
+    <div className="analyzer-layout">
     <section className="panel analyzer-panel" id="analyzer">
       <div className="panel-heading">
         <div className="panel-title-wrap">
@@ -607,19 +1050,82 @@ function ThreatAnalyzer({ api, onResult }) {
         </div>
       )}
     </section>
+    <aside className="panel analyzer-preview">
+      <PanelHeading kicker="CLIENT-SIDE PREVIEW" title="Signal context" />
+      <p className="panel-description">A local preflight view only. The backend remains authoritative for scoring and alert creation.</p>
+      <div className="preview-risk">
+        <div className="preview-ring" style={{ "--preview-risk": `${previewRisk}%` }}><strong>{previewRisk}</strong><small>EST.</small></div>
+        <div><span className="section-kicker">RISK INDICATOR</span><strong>{form.threat_type.replaceAll("_", " ")}</strong><small>Deterministic server scoring runs on submit.</small></div>
+      </div>
+      <div className="preview-detail"><span>Source IP</span><code>{form.source_ip || "—"}</code></div>
+      <div className="preview-detail"><span>Target</span><strong>{form.target || "—"}</strong></div>
+      <div className="preview-detail"><span>Payload length</span><strong>{form.payload.length.toLocaleString()} characters</strong></div>
+      <div className="preview-payload">{form.payload || "Payload context preview appears here as you type."}</div>
+      <div className="preview-stix">
+        <div className="section-kicker">STIX 2.1 INDICATOR PREVIEW</div>
+        {result?.stix_indicator ? (
+          <pre className="json-preview">{JSON.stringify(result.stix_indicator, null, 2)}</pre>
+        ) : (
+          <div className="preview-empty">Run analysis to create a signed indicator for this signal.</div>
+        )}
+      </div>
+    </aside>
+    </div>
   );
 }
 
-function AlertTriage({ alerts, events, total, alertError, threatError, role, onTriage, onVerify }) {
+function AlertTriage({
+  alerts,
+  events,
+  alertError,
+  threatError,
+  role,
+  selectedAlertId,
+  onSelectAlert,
+  onTriage,
+  onVerify,
+}) {
   const [pending, setPending] = useState("");
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
   const [resolutionAlertId, setResolutionAlertId] = useState("");
+  const [drawerAlertId, setDrawerAlertId] = useState(selectedAlertId);
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [sortField, setSortField] = useState("created_at");
+  const [sortDirection, setSortDirection] = useState("desc");
+  const [verificationNote, setVerificationNote] = useState("");
   const [resolutionDraft, setResolutionDraft] = useState({
     actionType: "Other",
     remediationSteps: "",
     evidenceRef: "",
   });
+  useEffect(() => {
+    if (selectedAlertId) setDrawerAlertId(selectedAlertId);
+  }, [selectedAlertId]);
+  const selectedAlert = alerts.find((alert) => alert.alert_id === drawerAlertId);
+  const visibleAlerts = useMemo(() => {
+    const filtered = alerts.filter((alert) => {
+      if (statusFilter === "all") return true;
+      if (statusFilter === "open") return ["new", "open"].includes(alert.status);
+      return alert.status === statusFilter;
+    });
+    return filtered.sort((left, right) => {
+      const leftValue = sortField === "created_at"
+        ? new Date(left.created_at).getTime()
+        : sortField === "risk_score"
+          ? Number(left.risk_score ?? 0)
+          : String(left[sortField] ?? "").toLowerCase();
+      const rightValue = sortField === "created_at"
+        ? new Date(right.created_at).getTime()
+        : sortField === "risk_score"
+          ? Number(right.risk_score ?? 0)
+          : String(right[sortField] ?? "").toLowerCase();
+      const comparison = typeof leftValue === "number"
+        ? leftValue - rightValue
+        : leftValue.localeCompare(rightValue);
+      return sortDirection === "asc" ? comparison : -comparison;
+    });
+  }, [alerts, statusFilter, sortField, sortDirection]);
 
   function openResolutionForm(alert) {
     const threatType = String(alert.threat_type ?? "").toLowerCase();
@@ -636,8 +1142,31 @@ function AlertTriage({ alerts, events, total, alertError, threatError, role, onT
     }
     setResolutionDraft({ actionType, remediationSteps, evidenceRef: "" });
     setResolutionAlertId(alert.alert_id);
+    setVerificationNote("");
     setActionError("");
     setNotice("");
+  }
+
+  function openDrawer(alertId) {
+    setDrawerAlertId(alertId);
+    onSelectAlert?.(alertId);
+    setResolutionAlertId("");
+    setActionError("");
+  }
+
+  function closeDrawer() {
+    setDrawerAlertId("");
+    onSelectAlert?.("");
+    setResolutionAlertId("");
+    setActionError("");
+  }
+
+  function toggleSort(field) {
+    if (sortField === field) setSortDirection((current) => current === "asc" ? "desc" : "asc");
+    else {
+      setSortField(field);
+      setSortDirection(field === "created_at" || field === "risk_score" ? "desc" : "asc");
+    }
   }
 
   async function changeStatus(alertId, status, resolution) {
@@ -665,7 +1194,7 @@ function AlertTriage({ alerts, events, total, alertError, threatError, role, onT
     setActionError("");
     setNotice("");
     try {
-      await onVerify(alert.alert_id, decision);
+      await onVerify(alert.alert_id, decision, verificationNote.trim() || undefined);
       setNotice(`Alert ${alert.alert_id.slice(0, 8)} ${decision === "approve" ? "verified and closed" : "returned for remediation"}.`);
     } catch (requestError) {
       setActionError(requestError.message || "Unable to verify this resolution.");
@@ -675,185 +1204,190 @@ function AlertTriage({ alerts, events, total, alertError, threatError, role, onT
   }
 
   return (
-    <section className="panel triage-panel" id="alerts">
-      <div className="panel-heading">
-        <div className="panel-title-wrap">
-          <span className="panel-icon panel-icon-amber"><Icon name="alert" /></span>
-          <div><span className="section-kicker">SOC QUEUE</span><h2>Alert triage</h2></div>
+    <>
+      <section className="panel triage-panel" id="alerts">
+        <div className="panel-heading">
+          <div><span className="section-kicker">MAKER-CHECKER QUEUE</span><h2>Alert triage & verification</h2></div>
+          <span className="queue-count">{alerts.length.toLocaleString()} <small>persisted alerts</small></span>
         </div>
-        <span className="queue-count">{total.toLocaleString()} <span>signals</span></span>
-      </div>
-      <p className="panel-description">Triage new analyzer alerts directly. Existing threat-feed events remain read-only because the API does not expose them as triage records.</p>
-      {alertError && <div className="panel-warning"><Icon name="alert" size={15} />Alert list: {alertError}</div>}
-      {threatError && <div className="panel-warning"><Icon name="alert" size={15} />Threat feed: {threatError}</div>}
-      {actionError && <div className="inline-error" role="alert">{actionError}</div>}
-      {notice && <div className="inline-success" role="status"><Icon name="check" size={15} />{notice}</div>}
-      <div className="table-scroll">
-        <table className="alerts-table">
-          <thead><tr><th>Signal</th><th>Source</th><th>Severity</th><th>Risk / confidence</th><th>Status</th><th>Response</th></tr></thead>
-          <tbody>
-            {alerts.map((alert) => (
-              <React.Fragment key={alert.alert_id}>
+        <div className="triage-toolbar">
+          <div className="filter-control">
+            <label htmlFor="alert-status-filter">Status</label>
+            <select id="alert-status-filter" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>
+              <option value="all">All statuses</option>
+              <option value="open">Open</option>
+              <option value="acknowledged">Acknowledged</option>
+              <option value="pending_verification">Pending verification</option>
+              <option value="resolved">Resolved</option>
+              <option value="false_positive">False positive</option>
+            </select>
+          </div>
+          <div className="table-summary"><strong>{visibleAlerts.length}</strong> of {alerts.length.toLocaleString()} alerts</div>
+        </div>
+        {alertError && <div className="panel-warning"><Icon name="alert" size={15} />Alert list: {alertError}</div>}
+        {threatError && <div className="panel-warning"><Icon name="alert" size={15} />Threat feed: {threatError}</div>}
+        {actionError && <div className="inline-error" role="alert">{actionError}</div>}
+        {notice && <div className="inline-success" role="status"><Icon name="check" size={15} />{notice}</div>}
+        {!visibleAlerts.length ? (
+          <div className="empty-state"><Icon name="alert" size={20} /><strong>No alerts in this view</strong><span>{alerts.length ? "Change the status filter to view other alerts." : "Analyzer-created alerts will appear here."}</span></div>
+        ) : (
+          <div className="table-scroll">
+            <table className="data-table alert-data-table">
+              <thead>
                 <tr>
-                  <td><strong>{alert.threat_type}</strong><span className="table-secondary">{alert.target}</span></td>
-                  <td className="mono">{alert.source_ip}</td>
-                  <td><span className={`severity-pill ${alert.severity}`}>{alert.severity}</span></td>
-                  <td><div className="score-cell"><span>{alert.risk_score}%</span><span className="score-track"><i style={{ width: `${alert.risk_score}%` }} /></span></div></td>
-                  <td><StatusBadge status={alert.status} /></td>
-                  <td>
-                    <div className="triage-actions">
-                      {alert.status === "pending_verification" ? (
-                        role === "admin" ? (
-                          <>
-                            <button className="mini-action resolve" type="button" onClick={() => verifyResolution(alert, "approve")} disabled={Boolean(pending)}>
-                              {pending === `${alert.alert_id}:approve` ? <span className="mini-spinner" /> : "Verify & Close"}
-                            </button>
-                            <button className="mini-action false" type="button" onClick={() => verifyResolution(alert, "reject")} disabled={Boolean(pending)}>
-                              {pending === `${alert.alert_id}:reject` ? <span className="mini-spinner" /> : "Reject"}
-                            </button>
-                          </>
-                        ) : <span className="readonly-label">Awaiting admin verification</span>
-                      ) : ["resolved", "false_positive"].includes(alert.status) ? (
-                        <span className="readonly-label">{alert.status === "resolved" ? "Resolution verified" : "Closed as false positive"}</span>
-                      ) : (
-                        <>
-                          <button
-                            className="mini-action ack"
-                            type="button"
-                            onClick={() => changeStatus(alert.alert_id, "acknowledged")}
-                            disabled={Boolean(pending)}
-                          >
-                            {pending === `${alert.alert_id}:acknowledged` ? <span className="mini-spinner" /> : "Acknowledge"}
-                          </button>
-                          <button
-                            className="mini-action resolve"
-                            type="button"
-                            onClick={() => openResolutionForm(alert)}
-                            disabled={Boolean(pending)}
-                          >
-                            Resolve
-                          </button>
-                          <button
-                            className="mini-action false"
-                            type="button"
-                            onClick={() => changeStatus(alert.alert_id, "false_positive")}
-                            disabled={Boolean(pending)}
-                          >
-                            {pending === `${alert.alert_id}:false_positive` ? <span className="mini-spinner" /> : "False positive"}
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  </td>
+                  <th><button type="button" onClick={() => toggleSort("threat_type")}>Alert / target <SortMark field="threat_type" active={sortField} direction={sortDirection} /></button></th>
+                  <th>Source IP</th>
+                  <th><button type="button" onClick={() => toggleSort("severity")}>Severity <SortMark field="severity" active={sortField} direction={sortDirection} /></button></th>
+                  <th><button type="button" onClick={() => toggleSort("risk_score")}>Risk <SortMark field="risk_score" active={sortField} direction={sortDirection} /></button></th>
+                  <th><button type="button" onClick={() => toggleSort("status")}>Status <SortMark field="status" active={sortField} direction={sortDirection} /></button></th>
+                  <th><button type="button" onClick={() => toggleSort("created_at")}>Created <SortMark field="created_at" active={sortField} direction={sortDirection} /></button></th>
+                  <th>Proof</th>
                 </tr>
-                {resolutionAlertId === alert.alert_id && (
-                  <tr>
-                    <td colSpan={6}>
-                      <form className="triage-actions" onSubmit={(event) => submitResolution(event, alert)}>
-                        <label>
-                          Action type
-                          <select
-                            value={resolutionDraft.actionType}
-                            onChange={(event) => setResolutionDraft((current) => ({ ...current, actionType: event.target.value }))}
-                            required
-                          >
-                            {["IP Blocklisted", "Rate Limit Applied", "DNS Sinkholed", "Patched", "Other"].map((action) => (
-                              <option key={action} value={action}>{action}</option>
-                            ))}
-                          </select>
-                        </label>
-                        <label>
-                          Remediation steps
-                          <textarea
-                            value={resolutionDraft.remediationSteps}
-                            onChange={(event) => setResolutionDraft((current) => ({ ...current, remediationSteps: event.target.value }))}
-                            required
-                            maxLength={5000}
-                            rows={3}
-                          />
-                        </label>
-                        <label>
-                          Evidence / Rule reference
-                          <input
-                            value={resolutionDraft.evidenceRef}
-                            onChange={(event) => setResolutionDraft((current) => ({ ...current, evidenceRef: event.target.value }))}
-                            placeholder="FW-RULE-402"
-                            required
-                            maxLength={500}
-                          />
-                        </label>
-                        <button className="mini-action resolve" type="submit" disabled={Boolean(pending)}>
-                          {pending === `${alert.alert_id}:resolved` ? <span className="mini-spinner" /> : "Submit proof"}
-                        </button>
-                        <button className="mini-action ack" type="button" onClick={() => setResolutionAlertId("")} disabled={Boolean(pending)}>Cancel</button>
-                      </form>
-                    </td>
+              </thead>
+              <tbody>
+                {visibleAlerts.map((alert) => (
+                  <tr key={alert.alert_id} className={selectedAlertId === alert.alert_id ? "selected-row" : ""}>
+                    <td><button className="table-primary-link" type="button" onClick={() => openDrawer(alert.alert_id)}><strong>{alert.threat_type}</strong><small>{alert.target}</small><small className="mono">{alert.alert_id}</small></button></td>
+                    <td className="mono">{alert.source_ip ?? "—"}</td>
+                    <td><span className={`severity-pill ${String(alert.severity ?? "unknown").toLowerCase()}`}>{alert.severity ?? "unknown"}</span></td>
+                    <td className="mono">{alert.risk_score ?? "—"}</td>
+                    <td><StatusBadge status={alert.status} /></td>
+                    <td className="mono">{alert.created_at ? new Date(alert.created_at).toLocaleString() : "—"}</td>
+                    <td>{alert.resolution?.evidenceRef ? <span className="evidence-tag">{alert.resolution.evidenceRef}</span> : "—"}</td>
                   </tr>
-                )}
-                {alert.resolution && (alert.status === "pending_verification" || alert.resolution.verifiedAt) && (
-                  <tr>
-                    <td colSpan={6}>
-                      <div className="pattern-box">
-                        <strong>{alert.status === "pending_verification" ? "Submitted resolution proof" : "Resolution proof"}</strong>
-                        <div>Action: {alert.resolution.actionType}</div>
-                        <div>Remediation: {alert.resolution.remediationSteps}</div>
-                        <div>Evidence / Rule reference: {alert.resolution.evidenceRef}</div>
-                        {alert.resolution.firewallRule && <div>Firewall rule: <code>{alert.resolution.firewallRule}</code></div>}
-                        <div>Submitted by: {alert.resolution.submittedBy} · {alert.resolution.submittedAt ? new Date(alert.resolution.submittedAt).toLocaleString() : "time unavailable"}</div>
-                        {alert.resolution.verificationNote && <div>Verification note: {alert.resolution.verificationNote}</div>}
-                      </div>
-                    </td>
-                  </tr>
-                )}
-              </React.Fragment>
-            ))}
-            {events.map((event, index) => (
-              <tr className="historical-row" key={event.threat_id ?? event.event_id ?? `event-${index}`}>
-                <td><strong>{event.attack_type ?? event.threat_type ?? "Threat event"}</strong><span className="table-secondary">{event.threat_id ?? event.event_id ?? "Historical feed item"}</span></td>
-                <td>{event.source_ip ?? event.source_operator ?? "—"}</td>
-                <td><span className={`severity-pill ${String(event.severity ?? "unknown").toLowerCase()}`}>{event.severity ?? "unknown"}</span></td>
-                <td>{Number.isFinite(Number(event.confidence)) ? `${Math.round(Number(event.confidence) * 100)}%` : "—"}</td>
-                <td><StatusBadge status={event.status ?? "new"} /></td>
-                <td><span className="readonly-label">Threat feed · read only</span></td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      {!alerts.length && !events.length && (
-        <div className="empty-state">
-          <span className="empty-icon"><Icon name="alert" size={20} /></span>
-          <strong>No alert signals yet</strong>
-          <span>Run the threat analyzer to generate an alert and enable live triage actions.</span>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {events.length > 0 && <p className="panel-footnote">Historical threat-feed events: {events.length}. These are read-only and do not enter resolution verification.</p>}
+      </section>
+
+      {selectedAlert && (
+        <div className="drawer-scrim" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) closeDrawer();
+        }}>
+          <aside className="detail-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+            <div className="drawer-head">
+              <div><span className="section-kicker">ALERT DETAIL</span><h2 id="drawer-title">{selectedAlert.threat_type}</h2><code>{selectedAlert.alert_id}</code></div>
+              <button className="icon-button" type="button" onClick={closeDrawer} aria-label="Close alert details">×</button>
+            </div>
+            {actionError && <div className="inline-error" role="alert">{actionError}</div>}
+            <div className="drawer-status"><StatusBadge status={selectedAlert.status} /><span className={`severity-pill ${String(selectedAlert.severity ?? "unknown").toLowerCase()}`}>{selectedAlert.severity ?? "unknown"}</span><span className="mono">{selectedAlert.risk_score ?? "—"} risk</span></div>
+            <div className="drawer-metadata">
+              <div><span>Source IP</span><code>{selectedAlert.source_ip ?? "—"}</code></div>
+              <div><span>Target</span><strong>{selectedAlert.target ?? "—"}</strong></div>
+              <div><span>Created</span><code>{selectedAlert.created_at ? new Date(selectedAlert.created_at).toLocaleString() : "—"}</code></div>
+              <div><span>Updated</span><code>{selectedAlert.updated_at ? new Date(selectedAlert.updated_at).toLocaleString() : "—"}</code></div>
+              <div><span>STIX indicator</span><code>{selectedAlert.stix_indicator_id ?? "Not linked"}</code></div>
+            </div>
+            <section className="drawer-section">
+              <h3>Analyst context / payload</h3>
+              <pre className="drawer-payload">{JSON.stringify(selectedAlert.payload ?? {}, null, 2)}</pre>
+            </section>
+            {selectedAlert.resolution && (
+              <section className="drawer-section proof-section">
+                <h3>Proof of resolution</h3>
+                <div className="proof-item"><span>Action type</span><strong>{selectedAlert.resolution.actionType ?? "—"}</strong></div>
+                <div className="proof-item"><span>Remediation</span><p>{selectedAlert.resolution.remediationSteps ?? "—"}</p></div>
+                <div className="proof-item"><span>Evidence reference</span><code>{selectedAlert.resolution.evidenceRef ?? "—"}</code></div>
+                <div className="proof-item"><span>Firewall rule</span><code className="firewall-rule">{selectedAlert.resolution.firewallRule ?? "Not generated"}</code></div>
+                <div className="proof-item"><span>Submitted by</span><strong>{selectedAlert.resolution.submittedBy ?? "—"}</strong></div>
+                <div className="proof-item"><span>Submitted at</span><code>{selectedAlert.resolution.submittedAt ? new Date(selectedAlert.resolution.submittedAt).toLocaleString() : "—"}</code></div>
+                <div className="proof-item"><span>Verified by / at</span><code>{selectedAlert.resolution.verifiedBy ?? "—"} · {selectedAlert.resolution.verifiedAt ? new Date(selectedAlert.resolution.verifiedAt).toLocaleString() : "—"}</code></div>
+                {selectedAlert.resolution.verificationNote && <div className="proof-note">{selectedAlert.resolution.verificationNote}</div>}
+              </section>
+            )}
+            <div className="drawer-actions">
+              {selectedAlert.status === "pending_verification" ? (
+                role === "admin" ? (
+                  <>
+                    <label className="drawer-note-label">Verification note (optional)<textarea value={verificationNote} onChange={(event) => setVerificationNote(event.target.value)} rows={2} maxLength={1000} placeholder="Record the review decision..." /></label>
+                    <button className="button button-primary" type="button" onClick={() => verifyResolution(selectedAlert, "approve")} disabled={Boolean(pending)}>{pending === `${selectedAlert.alert_id}:approve` ? "Verifying..." : "Verify & Close"}</button>
+                    <button className="button button-danger" type="button" onClick={() => verifyResolution(selectedAlert, "reject")} disabled={Boolean(pending)}>{pending === `${selectedAlert.alert_id}:reject` ? "Rejecting..." : "Reject"}</button>
+                  </>
+                ) : <div className="drawer-hint">Awaiting an administrator to verify submitted proof.</div>
+              ) : ["resolved", "false_positive"].includes(selectedAlert.status) ? (
+                <div className="drawer-hint">This alert is closed. Lifecycle evidence is recorded in the audit trail.</div>
+              ) : resolutionAlertId === selectedAlert.alert_id ? (
+                <form className="resolution-form" onSubmit={(event) => submitResolution(event, selectedAlert)}>
+                  <h3>Submit resolution proof</h3>
+                  <label>Action type<select value={resolutionDraft.actionType} onChange={(event) => setResolutionDraft((current) => ({ ...current, actionType: event.target.value }))} required>
+                    {["IP Blocklisted", "Rate Limit Applied", "DNS Sinkholed", "Patched", "Other"].map((action) => <option key={action} value={action}>{action}</option>)}
+                  </select></label>
+                  <label>Remediation steps<textarea value={resolutionDraft.remediationSteps} onChange={(event) => setResolutionDraft((current) => ({ ...current, remediationSteps: event.target.value }))} required maxLength={5000} rows={4} /></label>
+                  <label>Evidence / Rule reference<input value={resolutionDraft.evidenceRef} onChange={(event) => setResolutionDraft((current) => ({ ...current, evidenceRef: event.target.value }))} placeholder="FW-RULE-402" required maxLength={500} /></label>
+                  <div className="drawer-action-row">
+                    <button className="button button-primary" type="submit" disabled={Boolean(pending)}>{pending === `${selectedAlert.alert_id}:resolved` ? "Submitting..." : "Submit proof"}</button>
+                    <button className="button button-secondary" type="button" onClick={() => setResolutionAlertId("")} disabled={Boolean(pending)}>Cancel</button>
+                  </div>
+                </form>
+              ) : (
+                <>
+                  <button className="button button-secondary" type="button" onClick={() => changeStatus(selectedAlert.alert_id, "acknowledged")} disabled={Boolean(pending)}>Acknowledge</button>
+                  <button className="button button-danger" type="button" onClick={() => changeStatus(selectedAlert.alert_id, "false_positive")} disabled={Boolean(pending)}>False Positive</button>
+                  <button className="button button-primary" type="button" onClick={() => openResolutionForm(selectedAlert)}>Resolve</button>
+                </>
+              )}
+            </div>
+          </aside>
         </div>
       )}
-    </section>
+    </>
   );
+}
+
+function SortMark({ field, active, direction }) {
+  return <span className={`sort-mark ${active === field ? "active" : ""}`}>{active === field ? direction === "asc" ? "↑" : "↓" : "↕"}</span>;
 }
 
 function StatusBadge({ status }) {
   const normalized = String(status ?? "new").toLowerCase().replaceAll(" ", "_");
-  const pendingStyle = normalized === "pending_verification"
-    ? { backgroundColor: "#fff2cc", border: "1px solid #e5b94c", color: "#704b00" }
-    : undefined;
-  return <span className={`status-badge status-${normalized}`} style={pendingStyle}>{normalized.replaceAll("_", " ")}</span>;
+  const label = normalized === "new" ? "open" : normalized.replaceAll("_", " ");
+  return <span className={`status-badge status-${normalized}`}>{label}</span>;
 }
 
 function StixFeed({ objects, alerts, error, onRefresh, refreshing }) {
   const [copiedId, setCopiedId] = useState("");
   const [copyError, setCopyError] = useState("");
+  const [filter, setFilter] = useState("all");
+  const [search, setSearch] = useState("");
+  const [selectedObjectId, setSelectedObjectId] = useState("");
   const indicators = objects.filter((object) => object.type === "indicator");
-  const mitigations = objects.filter((object) => object.type === "course-of-action");
+  const relationships = objects.filter((object) => object.type === "relationship");
+  const normalizedSearch = search.trim().toLowerCase();
+  const filteredObjects = objects.filter((object) => {
+    if (filter === "indicator" && object.type !== "indicator") return false;
+    if (filter === "course-of-action" && object.type !== "course-of-action") return false;
+    return !normalizedSearch || `${object.name ?? ""} ${object.id ?? ""} ${object.description ?? ""}`.toLowerCase().includes(normalizedSearch);
+  });
   const alertByIndicator = useMemo(
     () => new Map(alerts.map((alert) => [alert.stix_indicator_id, alert])),
     [alerts],
   );
+  const selectedObject = objects.find((object) => object.id === selectedObjectId);
 
   async function copyObject(object) {
     setCopyError("");
     try {
       await navigator.clipboard.writeText(JSON.stringify(object, null, 2));
       setCopiedId(object.id);
+      window.setTimeout(() => setCopiedId(""), 1800);
+    } catch {
+      setCopyError("Clipboard access is unavailable in this browser.");
+    }
+  }
+
+  async function copyFirewallRule(object) {
+    const rule = firewallRuleFrom(object.description);
+    if (!rule) {
+      setCopyError("No firewall rule is published for this mitigation.");
+      return;
+    }
+    setCopyError("");
+    try {
+      await navigator.clipboard.writeText(rule);
+      setCopiedId(`${object.id}:firewall`);
       window.setTimeout(() => setCopiedId(""), 1800);
     } catch {
       setCopyError("Clipboard access is unavailable in this browser.");
@@ -886,23 +1420,43 @@ function StixFeed({ objects, alerts, error, onRefresh, refreshing }) {
       <div className="stix-feed-meta">
         <span><span className="tiny-dot" /> STIX 2.1 BUNDLE</span><button className="subtle-action" onClick={onRefresh} disabled={refreshing}><Icon name="refresh" size={14} />Refresh</button>
       </div>
-      {!objects.length ? (
-        <div className="empty-state stix-empty">
-          <span className="empty-icon"><Icon name="shield" size={20} /></span>
-          <strong>No STIX objects in feed</strong>
-          <span>Indicators and verified mitigation playbooks will appear here.</span>
+      <RelationshipGraph objects={objects} onSelect={(object) => setSelectedObjectId(object.id)} />
+      {selectedObject && (
+        <div className="graph-inspector">
+          <span className="section-kicker">SELECTED OBJECT</span>
+          <strong>{selectedObject.name ?? selectedObject.relationship_type ?? selectedObject.type}</strong>
+          <code>{selectedObject.id}</code>
+          <button className="text-action" type="button" onClick={() => copyObject(selectedObject)}>Copy selected JSON</button>
         </div>
+      )}
+      <div className="feed-controls">
+        <label className="filter-control">Object type
+          <select value={filter} onChange={(event) => setFilter(event.target.value)}>
+            <option value="all">All STIX objects</option>
+            <option value="indicator">Indicators</option>
+            <option value="course-of-action">Verified mitigations</option>
+          </select>
+        </label>
+        <label className="feed-search">Search feed
+          <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Name, ID, or content" />
+        </label>
+      </div>
+      {!objects.length ? (
+        <div className="empty-state stix-empty"><Icon name="shield" size={20} /><strong>No STIX objects in feed</strong><span>Indicators and verified mitigation playbooks will appear here.</span></div>
+      ) : !filteredObjects.length ? (
+        <div className="empty-state stix-empty"><strong>No matching objects</strong><span>Adjust the object type or search query.</span></div>
       ) : (
-        <div className="indicator-list">
-          {indicators.map((indicator) => {
+        <div className="stix-object-list">
+          {filteredObjects.map((object) => object.type === "indicator" ? (() => {
+            const indicator = object;
             const alert = alertByIndicator.get(indicator.id);
             const expiry = indicator.valid_until ? new Date(indicator.valid_until) : null;
             const expired = expiry && !Number.isNaN(expiry.getTime()) && expiry.getTime() < Date.now();
             return (
-              <article className="indicator-card" key={indicator.id}>
+              <article className="stix-object-card" key={indicator.id} onClick={() => setSelectedObjectId(indicator.id)}>
                 <div className="indicator-card-top">
                   <div><span className="indicator-type">{(indicator.labels?.[0] ?? "indicator").replaceAll("_", " ")}</span><span className="indicator-id">{indicator.id}</span></div>
-                  <button className="copy-button" onClick={() => copyObject(indicator)} type="button">
+                  <button className="copy-button" onClick={(event) => { event.stopPropagation(); copyObject(indicator); }} type="button">
                     <Icon name={copiedId === indicator.id ? "check" : "copy"} size={14} />
                     {copiedId === indicator.id ? "Copied" : "Copy JSON"}
                   </button>
@@ -916,32 +1470,89 @@ function StixFeed({ objects, alerts, error, onRefresh, refreshing }) {
                 </div>
               </article>
             );
-          })}
-          {mitigations.map((mitigation) => (
-            <article className="indicator-card" key={mitigation.id}>
+          })() : object.type === "course-of-action" ? (
+            <article className="stix-object-card mitigation-card" key={object.id} onClick={() => setSelectedObjectId(object.id)}>
               <div className="indicator-card-top">
-                <div><span className="indicator-type">VERIFIED MITIGATION</span><span className="indicator-id">{mitigation.id}</span></div>
-                <button className="copy-button" onClick={() => copyObject(mitigation)} type="button">
-                  <Icon name={copiedId === mitigation.id ? "check" : "copy"} size={14} />
-                  {copiedId === mitigation.id ? "Copied" : "Copy JSON"}
-                </button>
+                <div><span className="indicator-type">VERIFIED MITIGATION</span><span className="indicator-id">{object.id}</span></div>
+                <div className="card-actions">
+                  <button className="copy-button" onClick={(event) => { event.stopPropagation(); copyFirewallRule(object); }} type="button">
+                    <Icon name={copiedId === `${object.id}:firewall` ? "check" : "copy"} size={14} />
+                    {copiedId === `${object.id}:firewall` ? "Rule copied" : "Copy firewall rule"}
+                  </button>
+                  <button className="copy-button" onClick={(event) => { event.stopPropagation(); copyObject(object); }} type="button">
+                    <Icon name={copiedId === object.id ? "check" : "copy"} size={14} />
+                    {copiedId === object.id ? "Copied" : "Copy JSON"}
+                  </button>
+                </div>
               </div>
-              <p className="indicator-name">{mitigation.name}</p>
-              <div className="pattern-box">
-                <span>REMEDIATION PLAYBOOK</span>
-                <pre className="json-preview">{mitigation.description}</pre>
-              </div>
+              <p className="indicator-name">{object.name}</p>
+              <div className="playbook-copy">{object.description}</div>
               <div className="indicator-properties">
-                <div><span>Verified by</span><strong>{mitigation.x_fti_verification?.verified_by ?? "—"}</strong></div>
-                <div><span>Verified at</span><strong>{mitigation.x_fti_verification?.verified_at ? new Date(mitigation.x_fti_verification.verified_at).toLocaleString() : "—"}</strong></div>
+                <div><span>Verified by</span><strong>{object.x_fti_verification?.verified_by ?? "—"}</strong></div>
+                <div><span>Verified at</span><strong>{object.x_fti_verification?.verified_at ? new Date(object.x_fti_verification.verified_at).toLocaleString() : "—"}</strong></div>
+                <div><span>Linked indicator</span><strong>{relationships.find((relationship) => relationship.source_ref === object.id)?.target_ref ?? "—"}</strong></div>
               </div>
             </article>
-          ))}
+          ) : null)}
         </div>
       )}
       <div className="stix-footnote"><Icon name="lock" size={13} /> Indicators are signed on analysis; verified mitigations include resolution proof.</div>
     </section>
   );
+}
+
+function RelationshipGraph({ objects, onSelect }) {
+  const actions = objects.filter((object) => object.type === "course-of-action");
+  const indicators = objects.filter((object) => object.type === "indicator");
+  const relationships = objects.filter((object) => object.type === "relationship");
+  const nodes = relationships.map((relationship) => ({
+    relationship,
+    action: actions.find((object) => object.id === relationship.source_ref),
+    indicator: indicators.find((object) => object.id === relationship.target_ref),
+  })).filter((entry) => entry.action && entry.indicator);
+
+  if (!nodes.length) {
+    return (
+      <div className="relationship-wrap">
+        <div className="graph-title"><span className="section-kicker">STIX 2.1 RELATIONSHIP GRAPH</span></div>
+        <div className="graph-empty">Verified mitigation relationships will appear when a course of action mitigates an indicator.</div>
+      </div>
+    );
+  }
+
+  const rowHeight = 84;
+  return (
+    <div className="relationship-wrap">
+      <div className="graph-title"><span className="section-kicker">STIX 2.1 RELATIONSHIP GRAPH</span><span>{nodes.length} mitigates link{nodes.length === 1 ? "" : "s"}</span></div>
+      <svg className="relationship-svg" viewBox={`0 0 780 ${nodes.length * rowHeight + 12}`} role="img" aria-label="Course of action mitigates indicator relationship graph">
+        <defs><marker id="mitigates-arrow" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0 0L7 3L0 6" className="graph-arrowhead" /></marker></defs>
+        {nodes.map(({ relationship, action, indicator }, index) => {
+          const y = index * rowHeight + 38;
+          return (
+            <g key={relationship.id}>
+              <line x1="290" y1={y} x2="474" y2={y} className="graph-edge" markerEnd="url(#mitigates-arrow)" />
+              <text x="382" y={y - 9} textAnchor="middle" className="graph-edge-label">mitigates</text>
+              <g className="relationship-node action-node" role="button" tabIndex="0" onClick={() => onSelect(action)} onKeyDown={(event) => { if (event.key === "Enter") onSelect(action); }}>
+                <rect x="14" y={y - 25} width="276" height="50" rx="8" />
+                <text x="27" y={y - 3} className="graph-node-type">COURSE OF ACTION</text>
+                <text x="27" y={y + 13} className="graph-node-label">{action.name}</text>
+              </g>
+              <g className="relationship-node indicator-node" role="button" tabIndex="0" onClick={() => onSelect(indicator)} onKeyDown={(event) => { if (event.key === "Enter") onSelect(indicator); }}>
+                <rect x="476" y={y - 25} width="288" height="50" rx="8" />
+                <text x="489" y={y - 3} className="graph-node-type">INDICATOR</text>
+                <text x="489" y={y + 13} className="graph-node-label">{indicator.id}</text>
+              </g>
+            </g>
+          );
+        })}
+      </svg>
+      <p className="graph-caption">Select a node to inspect the published STIX object.</p>
+    </div>
+  );
+}
+
+function firewallRuleFrom(description = "") {
+  return description.match(/^Firewall rule:\s*(.+)$/m)?.[1]?.trim() || "";
 }
 
 function createUuid() {
