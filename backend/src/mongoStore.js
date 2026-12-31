@@ -1,5 +1,11 @@
 import { MongoClient } from "mongodb";
 import { isIP } from "node:net";
+import { randomUUID } from "node:crypto";
+
+function appendBounded(records, record, maxItems = 1000) {
+  records.push(record);
+  if (records.length > maxItems) records.splice(0, records.length - maxItems);
+}
 
 const IOC_FIELDS = new Map([
   ["ip.src", "ip"],
@@ -99,12 +105,21 @@ function extractIocs(predictions, detectionId, modelVersion, createdAt) {
 
 export class MongoStore {
   constructor({ uri, databaseName }) {
-    this.uri = uri;
+    this.uri = uri ?? process.env.MONGO_URI ?? process.env.MONGODB_URI;
     this.databaseName = databaseName;
     this.client = null;
     this.database = null;
     this.connected = false;
     this.error = null;
+    this.memory = {
+      alerts: [],
+      ctiEvents: [],
+      detections: [],
+      detectionEvents: [],
+      indicators: [],
+      iocs: [],
+      operatorReports: [],
+    };
   }
 
   async connect() {
@@ -125,6 +140,12 @@ export class MongoStore {
 
   async persist(artifacts) {
     if (!this.connected) {
+      if (!this.uri) {
+        this.memory.ctiEvents = artifacts.boundedEvents.map((event) => ({
+          ...event,
+          event_id: event.event_id ?? event.threat_id,
+        }));
+      }
       return;
     }
     await this.database.collection("threat_summaries").replaceOne(
@@ -151,7 +172,17 @@ export class MongoStore {
   }
 
   async persistDetectionEvents(events) {
-    if (!this.connected || events.length === 0) return;
+    if (events.length === 0) return;
+    if (!this.uri) {
+      for (const event of events) {
+        this.memory.detectionEvents = this.memory.detectionEvents.filter(
+          (stored) => stored.event_id !== event.event_id,
+        );
+        appendBounded(this.memory.detectionEvents, event);
+      }
+      return;
+    }
+    if (!this.connected) return;
     await this.database.collection("detection_events").createIndex(
       { event_id: 1 },
       { unique: true },
@@ -169,6 +200,13 @@ export class MongoStore {
   }
 
   async persistDetection(detection) {
+    if (!this.uri) {
+      this.memory.detections = this.memory.detections.filter(
+        (stored) => stored.detection_id !== detection.detection_id,
+      );
+      appendBounded(this.memory.detections, structuredClone(detection));
+      return true;
+    }
     if (!this.connected) return false;
     const collection = this.database.collection("detections");
     await collection.createIndex({ detection_id: 1 }, { unique: true });
@@ -182,7 +220,7 @@ export class MongoStore {
   }
 
   async persistCtiEvents({ detectionId, predictions, modelVersion, createdAt }) {
-    if (!this.connected || !predictions?.length) return;
+    if ((!this.connected && this.uri) || !predictions?.length) return;
     const eventsByAttackType = new Map();
     for (const prediction of predictions) {
       const attackType = prediction.predicted_class;
@@ -198,6 +236,29 @@ export class MongoStore {
     }
     if (eventsByAttackType.size === 0) return;
 
+    if (!this.uri) {
+      for (const [attackType, values] of eventsByAttackType) {
+        const scores = values.scores;
+        const event = {
+          event_id: `${detectionId}:${attackType}`,
+          detection_id: detectionId,
+          attack_type: attackType,
+          predicted_count: values.predicted_count,
+          average_model_score: scores.length
+            ? scores.reduce((sum, score) => sum + score, 0) / scores.length
+            : null,
+          maximum_model_score: scores.length ? Math.max(...scores) : null,
+          model_version: modelVersion,
+          created_at: createdAt,
+          verification_status: "model_generated_unverified",
+        };
+        this.memory.ctiEvents = this.memory.ctiEvents.filter(
+          (stored) => stored.event_id !== event.event_id,
+        );
+        appendBounded(this.memory.ctiEvents, event);
+      }
+      return;
+    }
     const collection = this.database.collection("cti_events");
     await collection.createIndex(
       { detection_id: 1, attack_type: 1 },
@@ -233,6 +294,19 @@ export class MongoStore {
   }
 
   async persistIocs({ detectionId, predictions, modelVersion, createdAt }) {
+      if (!this.uri) {
+        const records = extractIocs(predictions, detectionId, modelVersion, createdAt);
+        for (const record of records) {
+          const index = this.memory.iocs.findIndex((stored) => stored.ioc_id === record.ioc_id);
+          if (index >= 0) this.memory.iocs[index] = record;
+          else appendBounded(this.memory.iocs, record, 5000);
+        }
+        return {
+          saved: records.length > 0,
+          count: records.length,
+          status: records.length > 0 ? "saved" : "empty",
+        };
+      }
       if (!this.connected) return { saved: false, count: 0, status: "not_saved" };
       const records = extractIocs(predictions, detectionId, modelVersion, createdAt);
       if (!records.length) return { saved: false, count: 0, status: "empty" };
@@ -256,6 +330,15 @@ export class MongoStore {
     }
 
   async listIocs({ page, limit, search, iocType, attackType }) {
+      if (!this.uri) {
+        const filtered = this.memory.iocs.filter((ioc) =>
+          (!search || ioc.normalized_value.toLowerCase().includes(search.toLowerCase())) &&
+          (!iocType || ioc.ioc_type === iocType) &&
+          (!attackType || ioc.attack_type === attackType));
+        const iocs = filtered.sort((left, right) =>
+          new Date(right.created_at).getTime() - new Date(left.created_at).getTime());
+        return { iocs: iocs.slice((page - 1) * limit, page * limit), total: iocs.length };
+      }
       if (!this.connected) throw new Error("MongoDB is not connected");
       const collection = this.database.collection("iocs");
       const query = { verification_status: "model_generated_unverified" };
@@ -273,6 +356,7 @@ export class MongoStore {
     }
 
   async getIoc(iocId) {
+      if (!this.uri) return this.memory.iocs.find((ioc) => ioc.ioc_id === iocId) ?? null;
       if (!this.connected) throw new Error("MongoDB is not connected");
       return this.database.collection("iocs").findOne({
         ioc_id: iocId,
@@ -281,6 +365,12 @@ export class MongoStore {
     }
 
   async listCtiEvents(limit = 50) {
+    if (!this.uri) {
+      const events = [...this.memory.ctiEvents]
+        .sort((left, right) => new Date(right.created_at).getTime() - new Date(left.created_at).getTime())
+        .slice(0, limit);
+      return { events, total: this.memory.ctiEvents.length };
+    }
     if (!this.connected) {
       throw new Error("MongoDB is not connected");
     }
@@ -293,6 +383,11 @@ export class MongoStore {
   }
 
   async getCtiEvent(eventId) {
+    if (!this.uri) {
+      return this.memory.ctiEvents.find(
+        (event) => event.event_id === eventId || event.threat_id === eventId,
+      ) ?? null;
+    }
     if (!this.connected) {
       throw new Error("MongoDB is not connected");
     }
@@ -300,6 +395,19 @@ export class MongoStore {
   }
 
   async listDetections({ page, limit, search, attackType }) {
+    if (!this.uri) {
+      const normalizedSearch = search?.toLowerCase();
+      const filtered = this.memory.detections.filter((detection) =>
+        (!normalizedSearch ||
+          detection.detection_id.toLowerCase().includes(normalizedSearch) ||
+          detection.filename.toLowerCase().includes(normalizedSearch)) &&
+        (!attackType || detection.summary?.groups?.some((group) => group.attack_type === attackType)));
+      const detections = [...filtered]
+        .sort((left, right) => new Date(right.created_at).getTime() - new Date(left.created_at).getTime())
+        .slice((page - 1) * limit, page * limit)
+        .map(({ predictions: _predictions, ...detection }) => detection);
+      return { detections, total: filtered.length };
+    }
     if (!this.connected) {
       throw new Error("MongoDB is not connected");
     }
@@ -327,6 +435,9 @@ export class MongoStore {
   }
 
   async getDetection(detectionId) {
+    if (!this.uri) {
+      return this.memory.detections.find((detection) => detection.detection_id === detectionId) ?? null;
+    }
     if (!this.connected) {
       throw new Error("MongoDB is not connected");
     }
@@ -339,8 +450,91 @@ export class MongoStore {
     return {
       configured: Boolean(this.uri),
       connected: this.connected,
-      error: this.error,
+      error: this.error ? "MongoDB connection unavailable" : null,
+      storage_mode: this.uri ? (this.connected ? "mongodb" : "unavailable") : "memory",
     };
+  }
+
+  async createAlert(alert) {
+    this.assertWritable();
+    if (!this.uri) {
+      appendBounded(this.memory.alerts, structuredClone(alert));
+      return structuredClone(alert);
+    }
+    const collection = this.database.collection("alerts");
+    await collection.createIndex({ alert_id: 1 }, { unique: true });
+    await collection.replaceOne({ alert_id: alert.alert_id }, alert, { upsert: true });
+    return alert;
+  }
+
+  async triageAlert(alertId, { status, note }) {
+    this.assertWritable();
+    if (!this.uri) {
+      const alert = this.memory.alerts.find((record) => record.alert_id === alertId);
+      if (!alert) return null;
+      alert.status = status;
+      alert.updated_at = new Date();
+      if (note === undefined) delete alert.note;
+      else alert.note = note;
+      return structuredClone(alert);
+    }
+    const collection = this.database.collection("alerts");
+    const update = { $set: { status, updated_at: new Date() } };
+    if (note === undefined) update.$unset = { note: "" };
+    else update.$set.note = note;
+    const result = await collection.updateOne({ alert_id: alertId }, update);
+    if (!result.matchedCount) return null;
+    return collection.findOne({ alert_id: alertId });
+  }
+
+  async createStixIndicator(indicator, signature) {
+    this.assertWritable();
+    if (!this.uri) {
+      const existing = this.memory.indicators.findIndex(
+        (record) => record.indicator.id === indicator.id,
+      );
+      const stored = { indicator: structuredClone(indicator), signature };
+      if (existing === -1) appendBounded(this.memory.indicators, stored);
+      else this.memory.indicators[existing] = stored;
+      return structuredClone(stored);
+    }
+    const collection = this.database.collection("stix_indicators");
+    await collection.createIndex({ "indicator.id": 1 }, { unique: true });
+    const stored = { indicator, signature };
+    await collection.replaceOne({ "indicator.id": indicator.id }, stored, { upsert: true });
+    return stored;
+  }
+
+  async listStixIndicators() {
+    this.assertWritable();
+    if (!this.uri) {
+      return this.memory.indicators.map(({ indicator }) => structuredClone(indicator));
+    }
+    const records = await this.database.collection("stix_indicators")
+      .find({}, { projection: { _id: 0, indicator: 1 } })
+      .sort({ "indicator.created": -1 })
+      .toArray();
+    return records.map(({ indicator }) => indicator);
+  }
+
+  async createOperatorReport({ operator, report, received_at }) {
+    this.assertWritable();
+    const stored = {
+      report_id: randomUUID(),
+      operator,
+      report: structuredClone(report),
+      received_at,
+    };
+    if (!this.uri) {
+      appendBounded(this.memory.operatorReports, stored);
+      return structuredClone(stored);
+    }
+    await this.database.collection("operator_reports").insertOne(stored);
+    return stored;
+  }
+
+  assertWritable() {
+    if (this.uri && !this.connected) throw new Error("MongoDB is not connected");
   }
 
   async close() {

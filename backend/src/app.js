@@ -1,6 +1,10 @@
 import cors from "cors";
-import { randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import express from "express";
+import helmet from "helmet";
+import rateLimit from "express-rate-limit";
+import jwt from "jsonwebtoken";
+import { isIP } from "node:net";
 import { runInference } from "./inferenceRunner.js";
 
 function publicDetectionError(error) {
@@ -20,6 +24,83 @@ function logDetection(level, event, details = {}) {
 
 function queryStringValue(value) {
   return typeof value === "string" ? value : null;
+}
+
+function stableStringify(value) {
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value).sort().map((key) =>
+      `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function secureEquals(left, right) {
+  const leftBuffer = Buffer.from(String(left));
+  const rightBuffer = Buffer.from(String(right));
+  return leftBuffer.length === rightBuffer.length && timingSafeEqual(leftBuffer, rightBuffer);
+}
+
+function getSocUsers() {
+  const configuredUsers = process.env.SOC_USERS;
+  if (configuredUsers) {
+    const users = JSON.parse(configuredUsers);
+    if (!users || typeof users !== "object" || Array.isArray(users)) return null;
+    return Object.fromEntries(Object.entries(users).filter(([, user]) =>
+      user && typeof user.password === "string" && ["admin", "analyst"].includes(user.role)));
+  }
+  if (!process.env.DEMO_LOGIN_PASSWORD) return null;
+  return {
+    admin: { password: process.env.DEMO_LOGIN_PASSWORD, role: "admin" },
+    analyst: { password: process.env.DEMO_LOGIN_PASSWORD, role: "analyst" },
+  };
+}
+
+function configuredOperatorKeys() {
+  const rawKeys = process.env.OPERATOR_API_KEYS;
+  if (!rawKeys) return null;
+  const keys = JSON.parse(rawKeys);
+  if (!keys || typeof keys !== "object" || Array.isArray(keys)) return null;
+  const operatorEntries = Object.entries(keys).filter(([operator, key]) =>
+    /^operator_[a-d]$/.test(operator) && typeof key === "string" && key.length > 0);
+  return operatorEntries.length ? operatorEntries : null;
+}
+
+function makeStixIndicator({ sourceIp, threatType, target, createdAt }) {
+  const escapedThreatType = threatType.replace(/'/g, "\\'");
+  const escapedTarget = target.replace(/'/g, "\\'");
+  const addressType = isIP(sourceIp) === 6 ? "ipv6-addr" : "ipv4-addr";
+  return {
+    type: "indicator",
+    spec_version: "2.1",
+    id: `indicator--${randomUUID()}`,
+    created: createdAt.toISOString(),
+    modified: createdAt.toISOString(),
+    name: `${threatType} indicator`,
+    description: `${threatType} activity targeting ${escapedTarget}`,
+    pattern: `[${addressType}:value = '${sourceIp}']`,
+    pattern_type: "stix",
+    valid_from: createdAt.toISOString(),
+    valid_until: new Date(createdAt.getTime() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+    confidence: 75,
+    labels: [escapedThreatType],
+  };
+}
+
+function analyzeRisk(input) {
+  const threatType = input.threat_type.trim().toLowerCase();
+  const weights = {
+    ddos: 82,
+    malware: 88,
+    phishing: 76,
+    exploit: 90,
+    "brute-force": 72,
+    brute_force: 72,
+    scanning: 48,
+    suspicious: 55,
+  };
+  const digest = createHash("sha256").update(stableStringify(input)).digest();
+  return Math.min(100, (weights[threatType] ?? 50) + digest[0] % 11);
 }
 
 function createOperators(summary) {
@@ -43,14 +124,38 @@ function createOperators(summary) {
 export function createApp({ artifacts, mongoStore, inference = runInference }) {
   const app = express();
   app.disable("x-powered-by");
-  const configuredOrigins = process.env.CORS_ORIGIN
+  app.use(helmet());
+  app.use(rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 100,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    handler: (_request, response) => response.status(429).json({ error: "Too many requests." }),
+  }));
+  const configuredOrigins = process.env.FRONTEND_URL
     ?.split(",")
-    .map((origin) => origin.trim())
+    .map((origin) => {
+      try {
+        return new URL(origin.trim()).origin;
+      } catch {
+        return null;
+      }
+    })
     .filter(Boolean);
   app.use(cors({
-    origin: configuredOrigins?.length ? configuredOrigins : true,
+    origin(origin, callback) {
+      if (!origin) return callback(null, true);
+      if (configuredOrigins?.length) {
+        try {
+          return callback(null, configuredOrigins.includes(new URL(origin).origin));
+        } catch {
+          return callback(null, false);
+        }
+      }
+      return callback(null, /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(origin));
+    },
   }));
-  app.use(express.json({ limit: "64kb" }));
+  app.use(express.json({ limit: "100kb", strict: true }));
   const uploadLimit = process.env.DETECTION_MAX_BYTES ?? "5mb";
   app.use("/api/detection", express.raw({
     type: ["text/csv", "application/csv", "application/octet-stream"],
@@ -59,6 +164,108 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
 
   app.get("/api/health", (_request, response) => {
     response.json({ status: "ok", service: "federated-telecom-backend" });
+  });
+
+  app.post("/api/auth/login", (request, response) => {
+    const secret = process.env.JWT_SECRET;
+    let users;
+    try {
+      users = getSocUsers();
+    } catch {
+      response.status(503).json({ error: "Authentication is not configured." });
+      return;
+    }
+    if (!secret || !users) {
+      response.status(503).json({ error: "Authentication is not configured." });
+      return;
+    }
+    const { username, password } = request.body ?? {};
+    const account = typeof username === "string" ? users[username] : null;
+    if (!account || typeof password !== "string" || !secureEquals(password, account.password)) {
+      response.status(401).json({ error: "Invalid username or password." });
+      return;
+    }
+    const token = jwt.sign(
+      { role: account.role },
+      secret,
+      {
+        algorithm: "HS256",
+        subject: username,
+        issuer: "federated-telecom-api",
+        audience: "soc",
+        expiresIn: "1h",
+      },
+    );
+    response.json({ token, token_type: "Bearer", expires_in: 3600, role: account.role });
+  });
+
+  app.post("/api/operator/report", async (request, response) => {
+    let operatorKeys;
+    try {
+      operatorKeys = configuredOperatorKeys();
+    } catch {
+      response.status(503).json({ error: "Operator authentication is not configured." });
+      return;
+    }
+    const suppliedKey = request.get("x-operator-key");
+    const matchedOperator = typeof suppliedKey === "string"
+      ? operatorKeys?.find(([, key]) => secureEquals(suppliedKey, key))?.[0]
+      : null;
+    if (!matchedOperator) {
+      response.status(operatorKeys ? 401 : 503).json({
+        error: operatorKeys ? "Invalid operator key." : "Operator authentication is not configured.",
+      });
+      return;
+    }
+    if (!request.body || typeof request.body !== "object" || Array.isArray(request.body)) {
+      response.status(400).json({ error: "A JSON report object is required." });
+      return;
+    }
+    if (!mongoStore.createOperatorReport) {
+      response.status(503).json({ error: "Operator reports are temporarily unavailable." });
+      return;
+    }
+    try {
+      const report = await mongoStore.createOperatorReport({
+        operator: matchedOperator,
+        report: request.body,
+        received_at: new Date(),
+      });
+      response.status(201).json({ report });
+    } catch (error) {
+      logDetection("error", "operator_report_persistence_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      response.status(503).json({ error: "Operator reports are temporarily unavailable." });
+    }
+  });
+
+  app.use("/api", (request, response, next) => {
+    const secret = process.env.JWT_SECRET;
+    if (!secret) {
+      response.status(503).json({ error: "Authentication is not configured." });
+      return;
+    }
+    const authorization = request.get("authorization") ?? "";
+    const match = /^Bearer ([^\s]+)$/.exec(authorization);
+    if (!match) {
+      response.status(401).json({ error: "A valid Bearer token is required." });
+      return;
+    }
+    try {
+      request.auth = jwt.verify(match[1], secret, {
+        algorithms: ["HS256"],
+        issuer: "federated-telecom-api",
+        audience: "soc",
+      });
+      if (!["admin", "analyst"].includes(request.auth.role)) {
+        response.status(403).json({ error: "Insufficient role." });
+        return;
+      }
+      next();
+    } catch {
+      response.status(401).json({ error: "Invalid or expired Bearer token." });
+    }
   });
 
   app.get("/api/system/status", (_request, response) => {
@@ -106,6 +313,119 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
     response.json(artifacts.summary);
   });
 
+  app.post("/api/threats/analyze", async (request, response) => {
+    const { source_ip: sourceIp, target, threat_type: threatType, payload } = request.body ?? {};
+    if (
+      typeof sourceIp !== "string" || !isIP(sourceIp) ||
+      typeof target !== "string" || !target.trim() || target.length > 2048 ||
+      typeof threatType !== "string" || !threatType.trim() || threatType.length > 100 ||
+      !Object.hasOwn(request.body ?? {}, "payload") ||
+      Buffer.byteLength(JSON.stringify(payload) ?? "") > 80 * 1024
+    ) {
+      response.status(400).json({
+        error: "source_ip, target, threat_type, and a bounded JSON payload are required.",
+      });
+      return;
+    }
+    if (!mongoStore.createAlert || !mongoStore.createStixIndicator) {
+      response.status(503).json({ error: "Threat analysis persistence is temporarily unavailable." });
+      return;
+    }
+
+    const createdAt = new Date();
+    const riskScore = analyzeRisk({ source_ip: sourceIp, target, threat_type: threatType, payload });
+    const alert = {
+      alert_id: randomUUID(),
+      source_ip: sourceIp,
+      target: target.trim(),
+      threat_type: threatType.trim(),
+      payload,
+      risk_score: riskScore,
+      severity: riskScore >= 90 ? "critical" : riskScore >= 70 ? "high" : riskScore >= 40 ? "medium" : "low",
+      status: "new",
+      created_at: createdAt,
+      updated_at: createdAt,
+    };
+    const indicator = makeStixIndicator({
+      sourceIp,
+      threatType: threatType.trim(),
+      target: target.trim(),
+      createdAt,
+    });
+    alert.stix_indicator_id = indicator.id;
+    const secret = process.env.JWT_SECRET;
+    const signature = {
+      algorithm: "HMAC-SHA-256",
+      value: createHmac("sha256", secret).update(stableStringify(indicator)).digest("base64url"),
+    };
+
+    try {
+      const savedAlert = await mongoStore.createAlert(alert);
+      await mongoStore.createStixIndicator(indicator, signature);
+      response.status(201).json({
+        alert: savedAlert ?? alert,
+        stix_indicator: indicator,
+        signature,
+      });
+    } catch (error) {
+      logDetection("error", "threat_analysis_persistence_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      response.status(503).json({ error: "Threat analysis could not be persisted." });
+    }
+  });
+
+  app.post("/api/alerts/:id/triage", async (request, response) => {
+    const { status, note } = request.body ?? {};
+    if (!["acknowledged", "resolved", "false_positive"].includes(status)) {
+      response.status(400).json({
+        error: "status must be acknowledged, resolved, or false_positive.",
+      });
+      return;
+    }
+    if (note !== undefined && (typeof note !== "string" || note.length > 1000)) {
+      response.status(400).json({ error: "note must be a string of at most 1000 characters." });
+      return;
+    }
+    if (!mongoStore.triageAlert) {
+      response.status(503).json({ error: "Alert triage is temporarily unavailable." });
+      return;
+    }
+    try {
+      const alert = await mongoStore.triageAlert(request.params.id, { status, note });
+      if (!alert) {
+        response.status(404).json({ error: "Alert not found." });
+        return;
+      }
+      response.json({ alert });
+    } catch (error) {
+      logDetection("error", "alert_triage_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      response.status(503).json({ error: "Alert triage is temporarily unavailable." });
+    }
+  });
+
+  app.get("/api/stix/indicators", async (_request, response) => {
+    if (!mongoStore.listStixIndicators) {
+      response.status(503).json({ error: "STIX indicators are temporarily unavailable." });
+      return;
+    }
+    try {
+      const indicators = await mongoStore.listStixIndicators();
+      response.json({
+        type: "bundle",
+        id: `bundle--${randomUUID()}`,
+        objects: indicators,
+      });
+    } catch (error) {
+      logDetection("error", "stix_indicator_list_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      response.status(503).json({ error: "STIX indicators are temporarily unavailable." });
+    }
+  });
+
   app.get("/api/threats", async (request, response) => {
     const rawLimit = request.query.limit ?? "50";
     const limit = Number(rawLimit);
@@ -127,7 +447,7 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
     try {
       const result = await mongoStore.listCtiEvents(limit);
       response.json({
-        simulated_detection_events: false,
+        simulated_detection_events: !mongoStore.status().configured,
         limit,
         total: result.total,
         threats: result.events,
@@ -163,52 +483,52 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
       logDetection("error", "cti_event_retrieval_failed", {
         error: error instanceof Error ? error.message : String(error),
       });
-
-      app.get("/api/iocs", async (request, response) => {
-        const page = Number(queryStringValue(request.query.page) ?? "1");
-        const limit = Number(queryStringValue(request.query.limit) ?? "20");
-        const search = queryStringValue(request.query.search)?.trim() || null;
-        const iocType = queryStringValue(request.query.ioc_type)?.trim() || null;
-        const attackType = queryStringValue(request.query.attack_type)?.trim() || null;
-        if (!Number.isInteger(page) || page < 1) {
-          response.status(400).json({ error: "page must be a positive integer" });
-          return;
-        }
-        if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
-          response.status(400).json({ error: "limit must be an integer between 1 and 50" });
-          return;
-        }
-        try {
-          const result = await mongoStore.listIocs({ page, limit, search, iocType, attackType });
-          response.json({
-            iocs: result.iocs,
-            total: result.total,
-            pagination: { page, limit, total_pages: Math.ceil(result.total / limit) },
-          });
-        } catch (error) {
-          logDetection("error", "ioc_list_failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-          response.status(503).json({ error: "IOC records are temporarily unavailable." });
-        }
-      });
-
-      app.get("/api/iocs/:id", async (request, response) => {
-        try {
-          const ioc = await mongoStore.getIoc(request.params.id);
-          if (!ioc) {
-            response.status(404).json({ error: "IOC record not found" });
-            return;
-          }
-          response.json(ioc);
-        } catch (error) {
-          logDetection("error", "ioc_retrieval_failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-          response.status(503).json({ error: "IOC record is temporarily unavailable." });
-        }
-      });
       response.status(503).json({ error: "Threat intelligence record is temporarily unavailable." });
+    }
+  });
+
+  app.get("/api/iocs", async (request, response) => {
+    const page = Number(queryStringValue(request.query.page) ?? "1");
+    const limit = Number(queryStringValue(request.query.limit) ?? "20");
+    const search = queryStringValue(request.query.search)?.trim() || null;
+    const iocType = queryStringValue(request.query.ioc_type)?.trim() || null;
+    const attackType = queryStringValue(request.query.attack_type)?.trim() || null;
+    if (!Number.isInteger(page) || page < 1) {
+      response.status(400).json({ error: "page must be a positive integer" });
+      return;
+    }
+    if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+      response.status(400).json({ error: "limit must be an integer between 1 and 50" });
+      return;
+    }
+    try {
+      const result = await mongoStore.listIocs({ page, limit, search, iocType, attackType });
+      response.json({
+        iocs: result.iocs,
+        total: result.total,
+        pagination: { page, limit, total_pages: Math.ceil(result.total / limit) },
+      });
+    } catch (error) {
+      logDetection("error", "ioc_list_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      response.status(503).json({ error: "IOC records are temporarily unavailable." });
+    }
+  });
+
+  app.get("/api/iocs/:id", async (request, response) => {
+    try {
+      const ioc = await mongoStore.getIoc(request.params.id);
+      if (!ioc) {
+        response.status(404).json({ error: "IOC record not found" });
+        return;
+      }
+      response.json(ioc);
+    } catch (error) {
+      logDetection("error", "ioc_retrieval_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      response.status(503).json({ error: "IOC record is temporarily unavailable." });
     }
   });
 
@@ -383,12 +703,24 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
     }
   });
 
-  app.use((error, _request, response, _next) => {
-    if (error?.type === "entity.too.large") {
-      response.status(413).json({ error: "The uploaded CSV exceeds the configured size limit." });
+  app.use((error, request, response, next) => {
+    if (response.headersSent) {
+      next(error);
       return;
     }
-    response.status(400).json({ error: "The request could not be processed." });
+    if (error?.type === "entity.too.large") {
+      response.status(413).json({
+        error: request.path === "/api/detection"
+          ? "The uploaded CSV exceeds the configured size limit."
+          : "The request body exceeds the 100kb limit.",
+      });
+      return;
+    }
+    if (error?.type === "entity.parse.failed") {
+      response.status(400).json({ error: "The request body contains invalid JSON." });
+      return;
+    }
+    response.status(500).json({ error: "The request could not be processed." });
   });
 
   app.use((_request, response) => {

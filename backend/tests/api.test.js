@@ -1,7 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import jwt from "jsonwebtoken";
 import { createApp } from "../src/app.js";
 import { runInference } from "../src/inferenceRunner.js";
+import { MongoStore } from "../src/mongoStore.js";
+
+process.env.JWT_SECRET = "test-jwt-secret-for-backend-tests-32";
+process.env.DEMO_LOGIN_PASSWORD = "test-password";
+delete process.env.SOC_USERS;
+
+const authToken = jwt.sign(
+  { role: "admin" },
+  process.env.JWT_SECRET,
+  { subject: "test-admin", issuer: "federated-telecom-api", audience: "soc" },
+);
 
 const artifacts = {
   centralized: { model: "RandomForestClassifier", metrics: { accuracy: 0.9 } },
@@ -66,14 +78,24 @@ const app = createApp({
   mongoStore: { status: () => ({ configured: false, connected: false, error: null }) },
 });
 
-async function get(path) {
-  const server = app.listen(0);
+async function request(appInstance, path, options = {}) {
+  const server = appInstance.listen(0);
   await new Promise((resolve) => server.once("listening", resolve));
   const address = server.address();
-  const response = await fetch(`http://127.0.0.1:${address.port}${path}`);
+  const { auth, ...fetchOptions } = options;
+  const headers = { authorization: `Bearer ${authToken}`, ...fetchOptions.headers };
+  if (auth === false) delete headers.authorization;
+  const response = await fetch(`http://127.0.0.1:${address.port}${path}`, {
+    ...fetchOptions,
+    headers,
+  });
   const body = await response.json();
   await new Promise((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
   return { response, body };
+}
+
+async function get(path, options) {
+  return request(app, path, options);
 }
 
 test("serves health and actual federated data", async () => {
@@ -96,47 +118,105 @@ test("validates bounded threat limit and supports lookup", async () => {
   assert.equal(detail.body.threat_id, "threat-1");
 });
 
+test("requires a bearer token for SOC routes", async () => {
+  const result = await get("/api/threats", { auth: false });
+  assert.equal(result.response.status, 401);
+});
+
+test("supports configured demo login and persists analysis, triage, and STIX in memory", async () => {
+  const login = await get("/api/auth/login", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ username: "analyst", password: "test-password" }),
+    auth: false,
+  });
+  assert.equal(login.response.status, 200);
+  assert.equal(login.body.role, "analyst");
+  assert.ok(login.body.token);
+
+  const store = new MongoStore({ uri: "", databaseName: "test" });
+  await store.connect();
+  const featureApp = createApp({ artifacts, mongoStore: store });
+  const analyzed = await request(featureApp, "/api/threats/analyze", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      source_ip: "203.0.113.10",
+      target: "core-network",
+      threat_type: "malware",
+      payload: { sample: "suspicious" },
+    }),
+  });
+  assert.equal(analyzed.response.status, 201);
+  assert.ok(Number.isInteger(analyzed.body.alert.risk_score));
+  assert.equal(analyzed.body.alert.stix_indicator_id, analyzed.body.stix_indicator.id);
+  assert.equal(analyzed.body.signature.algorithm, "HMAC-SHA-256");
+  assert.ok(Date.parse(analyzed.body.stix_indicator.valid_until) > Date.now());
+
+  const triaged = await request(featureApp, `/api/alerts/${analyzed.body.alert.alert_id}/triage`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ status: "acknowledged", note: "Reviewed" }),
+  });
+  assert.equal(triaged.body.alert.status, "acknowledged");
+  assert.equal(triaged.body.alert.note, "Reviewed");
+
+  const bundle = await request(featureApp, "/api/stix/indicators");
+  assert.equal(bundle.body.type, "bundle");
+  assert.equal(bundle.body.objects.length, 1);
+  assert.equal(bundle.body.objects[0].spec_version, "2.1");
+});
+
+test("accepts operator reports only with a configured operator key", async () => {
+  process.env.OPERATOR_API_KEYS = JSON.stringify({ operator_a: "test-operator-key" });
+  const store = new MongoStore({ uri: "", databaseName: "test" });
+  await store.connect();
+  const operatorApp = createApp({ artifacts, mongoStore: store });
+  const result = await request(operatorApp, "/api/operator/report", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-operator-key": "test-operator-key",
+    },
+    body: JSON.stringify({ event: "telemetry" }),
+    auth: false,
+  });
+  delete process.env.OPERATOR_API_KEYS;
+  assert.equal(result.response.status, 201);
+  assert.equal(result.body.report.operator, "operator_a");
+});
+
 test("returns an honest empty threat list when no events are available", async () => {
   const emptyApp = createApp({
     artifacts: { ...artifacts, events: [], boundedEvents: [], summary: { ...artifacts.summary, event_count: 0 } },
     mongoStore: { status: () => ({ configured: false, connected: false, error: null }) },
   });
+  const empty = await request(emptyApp, "/api/threats");
+  assert.equal(empty.response.status, 200);
+  assert.deepEqual(empty.body.threats, []);
+});
 
-  test("accepts a validated CSV detection request", async () => {
-    const detectionApp = createApp({
-      artifacts,
-      mongoStore: { status: () => ({ configured: false, connected: false, error: null }) },
-      inference: async () => ({
-        model_version: "federated_iid_rounds_5",
-        processed_rows: 1,
-        benign_count: 1,
-        attack_count: 0,
-        predictions: [{ row_number: 2, predicted_class: "benign", model_score: 0.99 }],
-        summary: [{ predicted_class: "benign", count: 1 }],
-        attack_events: [],
-      }),
-    });
-    const server = detectionApp.listen(0);
-    await new Promise((resolve) => server.once("listening", resolve));
-    const address = server.address();
-    const response = await fetch(`http://127.0.0.1:${address.port}/api/detection`, {
-      method: "POST",
-      headers: { "content-type": "text/csv" },
-      body: "ip.len,tcp.port\n1,2\n",
-    });
-    const body = await response.json();
-    await new Promise((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
-    assert.equal(response.status, 200);
-    assert.equal(body.processed_rows, 1);
+test("accepts a validated CSV detection request", async () => {
+  const detectionApp = createApp({
+    artifacts,
+    mongoStore: { status: () => ({ configured: false, connected: false, error: null }) },
+    inference: async () => ({
+      model_version: "federated_iid_rounds_5",
+      processed_rows: 1,
+      benign_count: 1,
+      attack_count: 0,
+      predictions: [{ row_number: 2, predicted_class: "benign", model_score: 0.99 }],
+      summary: [{ predicted_class: "benign", count: 1 }],
+      attack_events: [],
+    }),
   });
-  const server = emptyApp.listen(0);
-  await new Promise((resolve) => server.once("listening", resolve));
-  const address = server.address();
-  const response = await fetch(`http://127.0.0.1:${address.port}/api/threats`);
-  const body = await response.json();
-  await new Promise((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
-  assert.equal(response.status, 200);
-  assert.deepEqual(body.threats, []);
+  const result = await request(detectionApp, "/api/detection", {
+    method: "POST",
+    headers: { "content-type": "text/csv" },
+    body: "ip.len,tcp.port\n1,2\n",
+  });
+  assert.equal(result.response.status, 200);
+  assert.equal(result.body.processed_rows, 1);
 });
 
 test("logs sanitized malformed upstream response diagnostics", async () => {
