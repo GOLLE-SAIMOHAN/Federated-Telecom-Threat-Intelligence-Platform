@@ -117,6 +117,7 @@ export class MongoStore {
       detections: [],
       detectionEvents: [],
       indicators: [],
+      mitigations: [],
       iocs: [],
       operatorReports: [],
     };
@@ -481,24 +482,84 @@ export class MongoStore {
       .toArray();
   }
 
-  async triageAlert(alertId, { status, note }) {
+  async getAlert(alertId) {
+    this.assertWritable();
+    if (!this.uri) {
+      const alert = this.memory.alerts.find((record) => record.alert_id === alertId);
+      return alert ? structuredClone(alert) : null;
+    }
+    return this.database.collection("alerts").findOne({ alert_id: alertId });
+  }
+
+  async triageAlert(alertId, { status, note, resolution, expectedStatus }) {
     this.assertWritable();
     if (!this.uri) {
       const alert = this.memory.alerts.find((record) => record.alert_id === alertId);
       if (!alert) return null;
+      if (expectedStatus && alert.status !== expectedStatus) return null;
       alert.status = status;
       alert.updated_at = new Date();
       if (note === undefined) delete alert.note;
       else alert.note = note;
+      if (resolution !== undefined) alert.resolution = structuredClone(resolution);
       return structuredClone(alert);
     }
     const collection = this.database.collection("alerts");
     const update = { $set: { status, updated_at: new Date() } };
+    const filter = { alert_id: alertId };
+    if (expectedStatus) filter.status = expectedStatus;
+    if (resolution !== undefined) update.$set.resolution = resolution;
     if (note === undefined) update.$unset = { note: "" };
     else update.$set.note = note;
-    const result = await collection.updateOne({ alert_id: alertId }, update);
+    const result = await collection.updateOne(filter, update);
     if (!result.matchedCount) return null;
     return collection.findOne({ alert_id: alertId });
+  }
+
+  async verifyAlert(alertId, { decision, note, verifiedBy }) {
+    const alert = await this.getAlert(alertId);
+    if (!alert) return null;
+    if (alert.status !== "pending_verification") {
+      const error = new Error("Alert is not pending verification.");
+      error.code = "ALERT_NOT_PENDING";
+      throw error;
+    }
+    const resolution = {
+      ...alert.resolution,
+      verifiedBy,
+      verifiedAt: new Date(),
+      verificationNote: note ?? (decision === "reject" ? "Rejected by administrator." : null),
+    };
+    const updatedAlert = await this.triageAlert(alertId, {
+      status: decision === "approve" ? "resolved" : "acknowledged",
+      resolution,
+      expectedStatus: "pending_verification",
+    });
+    if (!updatedAlert) {
+      const error = new Error("Alert is not pending verification.");
+      error.code = "ALERT_NOT_PENDING";
+      throw error;
+    }
+    return updatedAlert;
+  }
+
+  async createStixMitigation({ alertId, courseOfAction, relationship }) {
+    this.assertWritable();
+    const stored = {
+      alert_id: alertId,
+      course_of_action: structuredClone(courseOfAction),
+      relationship: relationship ? structuredClone(relationship) : null,
+    };
+    if (!this.uri) {
+      const index = this.memory.mitigations.findIndex((record) => record.alert_id === alertId);
+      if (index === -1) appendBounded(this.memory.mitigations, stored);
+      else this.memory.mitigations[index] = stored;
+      return structuredClone(stored);
+    }
+    const collection = this.database.collection("stix_mitigations");
+    await collection.createIndex({ alert_id: 1 }, { unique: true });
+    await collection.replaceOne({ alert_id: alertId }, stored, { upsert: true });
+    return stored;
   }
 
   async createStixIndicator(indicator, signature) {
@@ -522,13 +583,27 @@ export class MongoStore {
   async listStixIndicators() {
     this.assertWritable();
     if (!this.uri) {
-      return this.memory.indicators.map(({ indicator }) => structuredClone(indicator));
+      return [
+        ...this.memory.indicators.map(({ indicator }) => structuredClone(indicator)),
+        ...this.memory.mitigations.flatMap(({ course_of_action, relationship }) =>
+          [course_of_action, relationship].filter(Boolean).map((object) => structuredClone(object))),
+      ].sort((left, right) =>
+        new Date(right.created).getTime() - new Date(left.created).getTime());
     }
-    const records = await this.database.collection("stix_indicators")
-      .find({}, { projection: { _id: 0, indicator: 1 } })
-      .sort({ "indicator.created": -1 })
-      .toArray();
-    return records.map(({ indicator }) => indicator);
+    const [records, mitigations] = await Promise.all([
+      this.database.collection("stix_indicators")
+        .find({}, { projection: { _id: 0, indicator: 1 } })
+        .toArray(),
+      this.database.collection("stix_mitigations")
+        .find({}, { projection: { _id: 0, course_of_action: 1, relationship: 1 } })
+        .toArray(),
+    ]);
+    return [
+      ...records.map(({ indicator }) => indicator),
+      ...mitigations.flatMap(({ course_of_action, relationship }) =>
+        [course_of_action, relationship].filter(Boolean)),
+    ].sort((left, right) =>
+      new Date(right.created).getTime() - new Date(left.created).getTime());
   }
 
   async createOperatorReport({ operator, report, received_at }) {

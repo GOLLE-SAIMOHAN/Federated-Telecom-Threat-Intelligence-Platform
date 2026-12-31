@@ -87,6 +87,47 @@ function makeStixIndicator({ sourceIp, threatType, target, createdAt }) {
   };
 }
 
+function makeStixMitigation(alert) {
+  const createdAt = new Date();
+  const timestamp = createdAt.toISOString();
+  const resolution = alert.resolution;
+  const courseOfAction = {
+    type: "course-of-action",
+    spec_version: "2.1",
+    id: `course-of-action--${randomUUID()}`,
+    created: timestamp,
+    modified: timestamp,
+    name: `Verified ${alert.threat_type} mitigation`,
+    description: [
+      `Action type: ${resolution.actionType}`,
+      `Remediation steps: ${resolution.remediationSteps}`,
+      `Evidence reference: ${resolution.evidenceRef}`,
+      `Firewall rule: ${resolution.firewallRule ?? "Not provided"}`,
+    ].join("\n"),
+    x_fti_verification: {
+      alert_id: alert.alert_id,
+      submitted_by: resolution.submittedBy,
+      submitted_at: new Date(resolution.submittedAt).toISOString(),
+      verified_by: resolution.verifiedBy,
+      verified_at: new Date(resolution.verifiedAt).toISOString(),
+      verification_note: resolution.verificationNote ?? null,
+    },
+  };
+  const relationship = alert.stix_indicator_id
+    ? {
+        type: "relationship",
+        spec_version: "2.1",
+        id: `relationship--${randomUUID()}`,
+        created: timestamp,
+        modified: timestamp,
+        relationship_type: "mitigates",
+        source_ref: courseOfAction.id,
+        target_ref: alert.stix_indicator_id,
+      }
+    : null;
+  return { courseOfAction, relationship };
+}
+
 function analyzeRisk(input) {
   const threatType = input.threat_type.trim().toLowerCase();
   const weights = {
@@ -393,9 +434,10 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
 
   app.post("/api/alerts/:id/triage", async (request, response) => {
     const { status, note } = request.body ?? {};
-    if (!["acknowledged", "resolved", "false_positive"].includes(status)) {
+    const submitsResolution = status === "pending_verification" || status === "resolved";
+    if (!["acknowledged", "pending_verification", "resolved", "false_positive"].includes(status)) {
       response.status(400).json({
-        error: "status must be acknowledged, resolved, or false_positive.",
+        error: "status must be acknowledged, pending_verification, resolved, or false_positive.",
       });
       return;
     }
@@ -403,22 +445,133 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
       response.status(400).json({ error: "note must be a string of at most 1000 characters." });
       return;
     }
-    if (!mongoStore.triageAlert) {
+    const submittedResolution = request.body?.resolution ?? request.body;
+    if (submitsResolution && (
+      !submittedResolution ||
+      typeof submittedResolution !== "object" ||
+      Array.isArray(submittedResolution) ||
+      !["actionType", "remediationSteps", "evidenceRef"].every((field) =>
+        typeof submittedResolution[field] === "string" && submittedResolution[field].trim()) ||
+      submittedResolution.actionType.length > 100 ||
+      submittedResolution.remediationSteps.length > 5000 ||
+      submittedResolution.evidenceRef.length > 500
+    )) {
+      response.status(400).json({
+        error: "actionType, remediationSteps, and evidenceRef are required for resolution proof.",
+      });
+      return;
+    }
+    if (!mongoStore.triageAlert || (submitsResolution && !mongoStore.getAlert)) {
       response.status(503).json({ error: "Alert triage is temporarily unavailable." });
       return;
     }
     try {
-      const alert = await mongoStore.triageAlert(request.params.id, { status, note });
+      let currentAlert;
+      let resolution;
+      let effectiveStatus = status;
+      if (submitsResolution) {
+        currentAlert = await mongoStore.getAlert(request.params.id);
+        if (!currentAlert) {
+          response.status(404).json({ error: "Alert not found." });
+          return;
+        }
+        if (request.auth.role === "analyst") effectiveStatus = "pending_verification";
+        const submittedAt = new Date();
+        const verifiedDirectly = effectiveStatus === "resolved";
+        resolution = {
+          actionType: submittedResolution.actionType.trim(),
+          remediationSteps: submittedResolution.remediationSteps.trim(),
+          evidenceRef: submittedResolution.evidenceRef.trim(),
+          firewallRule: isIP(currentAlert.source_ip)
+            ? `iptables -A INPUT -s ${currentAlert.source_ip} -j DROP`
+            : null,
+          submittedBy: request.auth.sub,
+          submittedAt,
+          verifiedBy: verifiedDirectly ? request.auth.sub : null,
+          verifiedAt: verifiedDirectly ? submittedAt : null,
+          verificationNote: verifiedDirectly ? note ?? null : null,
+        };
+        if (verifiedDirectly && !mongoStore.createStixMitigation) {
+          response.status(503).json({ error: "STIX mitigation publishing is temporarily unavailable." });
+          return;
+        }
+      }
+      const alert = await mongoStore.triageAlert(request.params.id, {
+        status: effectiveStatus,
+        note,
+        resolution,
+      });
       if (!alert) {
         response.status(404).json({ error: "Alert not found." });
         return;
       }
-      response.json({ alert });
+      let mitigation;
+      if (effectiveStatus === "resolved" && submitsResolution) {
+        const { courseOfAction, relationship } = makeStixMitigation(alert);
+        await mongoStore.createStixMitigation({
+          alertId: alert.alert_id,
+          courseOfAction,
+          relationship,
+        });
+        mitigation = { course_of_action: courseOfAction, relationship };
+      }
+      response.json({ alert, ...mitigation });
     } catch (error) {
       logDetection("error", "alert_triage_failed", {
         error: error instanceof Error ? error.message : String(error),
       });
       response.status(503).json({ error: "Alert triage is temporarily unavailable." });
+    }
+  });
+
+  app.post("/api/alerts/:id/verify", async (request, response) => {
+    if (request.auth.role !== "admin") {
+      response.status(403).json({ error: "Only admins can verify resolutions." });
+      return;
+    }
+    const { decision, note } = request.body ?? {};
+    if (!["approve", "reject"].includes(decision)) {
+      response.status(400).json({ error: "decision must be approve or reject." });
+      return;
+    }
+    if (note !== undefined && (typeof note !== "string" || note.length > 1000)) {
+      response.status(400).json({ error: "note must be a string of at most 1000 characters." });
+      return;
+    }
+    if (!mongoStore.verifyAlert || (decision === "approve" && !mongoStore.createStixMitigation)) {
+      response.status(503).json({ error: "Alert verification is temporarily unavailable." });
+      return;
+    }
+    try {
+      const alert = await mongoStore.verifyAlert(request.params.id, {
+        decision,
+        note,
+        verifiedBy: request.auth.sub,
+      });
+      if (!alert) {
+        response.status(404).json({ error: "Alert not found." });
+        return;
+      }
+      if (decision === "approve") {
+        const { courseOfAction, relationship } = makeStixMitigation(alert);
+        await mongoStore.createStixMitigation({
+          alertId: alert.alert_id,
+          courseOfAction,
+          relationship,
+        });
+        response.json({ alert, course_of_action: courseOfAction, relationship });
+        return;
+      }
+      response.json({ alert });
+    } catch (error) {
+      if (error?.code === "ALERT_NOT_PENDING") {
+        response.status(409).json({ error: "Alert is not pending verification." });
+        return;
+      }
+      logDetection("error", "alert_verification_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      response.status(503).json({ error: "Alert verification is temporarily unavailable." });
     }
   });
 

@@ -14,6 +14,11 @@ const authToken = jwt.sign(
   process.env.JWT_SECRET,
   { subject: "test-admin", issuer: "federated-telecom-api", audience: "soc" },
 );
+const analystToken = jwt.sign(
+  { role: "analyst" },
+  process.env.JWT_SECRET,
+  { subject: "test-analyst", issuer: "federated-telecom-api", audience: "soc" },
+);
 
 const artifacts = {
   centralized: { model: "RandomForestClassifier", metrics: { accuracy: 0.9 } },
@@ -82,8 +87,8 @@ async function request(appInstance, path, options = {}) {
   const server = appInstance.listen(0);
   await new Promise((resolve) => server.once("listening", resolve));
   const address = server.address();
-  const { auth, ...fetchOptions } = options;
-  const headers = { authorization: `Bearer ${authToken}`, ...fetchOptions.headers };
+  const { auth, token, ...fetchOptions } = options;
+  const headers = { authorization: `Bearer ${token ?? authToken}`, ...fetchOptions.headers };
   if (auth === false) delete headers.authorization;
   const response = await fetch(`http://127.0.0.1:${address.port}${path}`, {
     ...fetchOptions,
@@ -153,6 +158,56 @@ test("supports configured demo login and persists analysis, triage, and STIX in 
   assert.equal(analyzed.body.signature.algorithm, "HMAC-SHA-256");
   assert.ok(Date.parse(analyzed.body.stix_indicator.valid_until) > Date.now());
 
+  const proof = {
+    actionType: "IP Blocklisted",
+    remediationSteps: "Blocked the malicious source at the network edge.",
+    evidenceRef: "FW-RULE-402",
+  };
+  const missingProof = await request(featureApp, `/api/alerts/${analyzed.body.alert.alert_id}/triage`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ status: "resolved" }),
+    token: analystToken,
+  });
+  assert.equal(missingProof.response.status, 400);
+
+  const resolution = await request(featureApp, `/api/alerts/${analyzed.body.alert.alert_id}/triage`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ status: "resolved", resolution: proof }),
+    token: analystToken,
+  });
+  assert.equal(resolution.response.status, 200);
+  assert.equal(resolution.body.alert.status, "pending_verification");
+  assert.equal(resolution.body.alert.resolution.submittedBy, "test-analyst");
+  assert.equal(
+    resolution.body.alert.resolution.firewallRule,
+    "iptables -A INPUT -s 203.0.113.10 -j DROP",
+  );
+
+  const analystVerification = await request(featureApp, `/api/alerts/${analyzed.body.alert.alert_id}/verify`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ decision: "approve" }),
+    token: analystToken,
+  });
+  assert.equal(analystVerification.response.status, 403);
+
+  const approved = await request(featureApp, `/api/alerts/${analyzed.body.alert.alert_id}/verify`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ decision: "approve", note: "Evidence reviewed." }),
+  });
+  assert.equal(approved.response.status, 200);
+  assert.equal(approved.body.alert.status, "resolved");
+  assert.equal(approved.body.alert.resolution.verifiedBy, "test-admin");
+  assert.equal(approved.body.course_of_action.type, "course-of-action");
+  assert.match(approved.body.course_of_action.description, /FW-RULE-402/);
+  assert.equal(approved.body.relationship.type, "relationship");
+  assert.equal(approved.body.relationship.relationship_type, "mitigates");
+  assert.equal(approved.body.relationship.source_ref, approved.body.course_of_action.id);
+  assert.equal(approved.body.relationship.target_ref, analyzed.body.stix_indicator.id);
+
   await store.createAlert({
     ...analyzed.body.alert,
     alert_id: "older-alert",
@@ -164,7 +219,7 @@ test("supports configured demo login and persists analysis, triage, and STIX in 
   assert.equal(listedAlerts.body.alerts[0].alert_id, analyzed.body.alert.alert_id);
   assert.equal(listedAlerts.body.alerts[1].alert_id, "older-alert");
 
-  const triaged = await request(featureApp, `/api/alerts/${analyzed.body.alert.alert_id}/triage`, {
+  const triaged = await request(featureApp, "/api/alerts/older-alert/triage", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ status: "acknowledged", note: "Reviewed" }),
@@ -172,10 +227,29 @@ test("supports configured demo login and persists analysis, triage, and STIX in 
   assert.equal(triaged.body.alert.status, "acknowledged");
   assert.equal(triaged.body.alert.note, "Reviewed");
 
+  const rejectedProof = await request(featureApp, "/api/alerts/older-alert/triage", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ status: "pending_verification", resolution: proof }),
+    token: analystToken,
+  });
+  assert.equal(rejectedProof.body.alert.status, "pending_verification");
+  const rejected = await request(featureApp, "/api/alerts/older-alert/verify", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ decision: "reject", note: "Attach the change ticket." }),
+  });
+  assert.equal(rejected.body.alert.status, "acknowledged");
+  assert.equal(rejected.body.alert.resolution.verificationNote, "Attach the change ticket.");
+
   const bundle = await request(featureApp, "/api/stix/indicators");
   assert.equal(bundle.body.type, "bundle");
-  assert.equal(bundle.body.objects.length, 1);
-  assert.equal(bundle.body.objects[0].spec_version, "2.1");
+  assert.equal(bundle.body.objects.length, 3);
+  assert.deepEqual(
+    bundle.body.objects.map((object) => object.type).sort(),
+    ["course-of-action", "indicator", "relationship"],
+  );
+  assert.ok(bundle.body.objects.every((object) => object.spec_version === "2.1"));
 });
 
 test("accepts operator reports only with a configured operator key", async () => {

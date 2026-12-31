@@ -251,6 +251,20 @@ function Dashboard({ token, role, onLogout }) {
     onUnauthorized: onLogout,
   }), [token, onLogout]);
 
+  function addMitigationToFeed(result) {
+    const additions = [result?.course_of_action, result?.relationship].filter(Boolean);
+    if (!additions.length) return;
+    setSnapshot((current) => {
+      const seen = new Set();
+      const objects = [...additions, ...(current.stix?.objects ?? [])].filter((object) => {
+        if (!object?.id || seen.has(object.id)) return false;
+        seen.add(object.id);
+        return true;
+      });
+      return { ...current, stix: { ...(current.stix ?? {}), objects } };
+    });
+  }
+
   const loadDashboard = useCallback(async () => {
     setRefreshing(true);
     const requests = [
@@ -290,16 +304,32 @@ function Dashboard({ token, role, onLogout }) {
     ].slice(0, 100));
   }
 
-  async function triageAlert(alertId, status) {
+  async function triageAlert(alertId, status, resolution) {
     const result = await api(`/api/alerts/${encodeURIComponent(alertId)}/triage`, {
       method: "POST",
-      body: JSON.stringify({ status }),
+      body: JSON.stringify({ status, ...(resolution ? { resolution } : {}) }),
     });
     if (result?.alert) {
       setGeneratedAlerts((current) => [
         result.alert,
         ...current.filter((alert) => alert.alert_id !== result.alert.alert_id),
       ].slice(0, 100));
+      addMitigationToFeed(result);
+    }
+    return result?.alert;
+  }
+
+  async function verifyAlert(alertId, decision, note) {
+    const result = await api(`/api/alerts/${encodeURIComponent(alertId)}/verify`, {
+      method: "POST",
+      body: JSON.stringify({ decision, ...(note ? { note } : {}) }),
+    });
+    if (result?.alert) {
+      setGeneratedAlerts((current) => [
+        result.alert,
+        ...current.filter((alert) => alert.alert_id !== result.alert.alert_id),
+      ].slice(0, 100));
+      addMitigationToFeed(result);
     }
     return result?.alert;
   }
@@ -320,7 +350,7 @@ function Dashboard({ token, role, onLogout }) {
     });
   }, [generatedAlerts, snapshot.alerts]);
   const totalAlerts = historicalTotal + alerts.length;
-  const indicators = useMemo(() => {
+  const stixObjects = useMemo(() => {
     const seen = new Set();
     return [...generatedIndicators, ...(snapshot.stix?.objects ?? [])].filter((indicator) => {
       if (!indicator?.id || seen.has(indicator.id)) return false;
@@ -328,6 +358,10 @@ function Dashboard({ token, role, onLogout }) {
       return true;
     });
   }, [generatedIndicators, snapshot.stix]);
+  const indicators = useMemo(
+    () => stixObjects.filter((object) => object.type === "indicator"),
+    [stixObjects],
+  );
   const roundCount = snapshot.system?.federated?.rounds ??
     snapshot.experiments?.federated?.iid?.configuration?.rounds;
 
@@ -422,7 +456,7 @@ function Dashboard({ token, role, onLogout }) {
           <div className="workspace-grid">
             <ThreatAnalyzer api={api} onResult={addAnalysisResult} />
             <StixFeed
-              indicators={indicators}
+              objects={stixObjects}
               alerts={alerts}
               error={panelErrors.stix}
               onRefresh={loadDashboard}
@@ -436,7 +470,9 @@ function Dashboard({ token, role, onLogout }) {
             total={totalAlerts}
             alertError={panelErrors.alerts}
             threatError={panelErrors.threats}
+            role={role}
             onTriage={triageAlert}
+            onVerify={verifyAlert}
           />
 
           <footer className="page-footer">
@@ -574,20 +610,65 @@ function ThreatAnalyzer({ api, onResult }) {
   );
 }
 
-function AlertTriage({ alerts, events, total, alertError, threatError, onTriage }) {
+function AlertTriage({ alerts, events, total, alertError, threatError, role, onTriage, onVerify }) {
   const [pending, setPending] = useState("");
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
+  const [resolutionAlertId, setResolutionAlertId] = useState("");
+  const [resolutionDraft, setResolutionDraft] = useState({
+    actionType: "Other",
+    remediationSteps: "",
+    evidenceRef: "",
+  });
 
-  async function changeStatus(alertId, status) {
+  function openResolutionForm(alert) {
+    const threatType = String(alert.threat_type ?? "").toLowerCase();
+    let actionType = "Other";
+    let remediationSteps = "Investigate the affected source and apply the appropriate containment controls.";
+    if (threatType.includes("ddos")) {
+      actionType = "Rate Limit Applied";
+      remediationSteps = "Apply rate limiting at the network edge and block the malicious source IP.";
+    } else if (threatType.includes("smish") || threatType.includes("sms") || threatType.includes("phish")) {
+      remediationSteps = "Apply an SMSC sender filter and block the identified malicious sender.";
+    } else if (threatType.includes("botnet")) {
+      actionType = "DNS Sinkholed";
+      remediationSteps = "Sinkhole the botnet domains in DNS and block associated command-and-control traffic.";
+    }
+    setResolutionDraft({ actionType, remediationSteps, evidenceRef: "" });
+    setResolutionAlertId(alert.alert_id);
+    setActionError("");
+    setNotice("");
+  }
+
+  async function changeStatus(alertId, status, resolution) {
     setPending(`${alertId}:${status}`);
     setActionError("");
     setNotice("");
     try {
-      await onTriage(alertId, status);
-      setNotice(`Alert ${alertId.slice(0, 8)} marked ${status.replaceAll("_", " ")}.`);
+      const alert = await onTriage(alertId, status, resolution);
+      setNotice(`Alert ${alertId.slice(0, 8)} marked ${(alert?.status ?? status).replaceAll("_", " ")}.`);
+      setResolutionAlertId("");
     } catch (requestError) {
       setActionError(requestError.message || "Unable to update this alert.");
+    } finally {
+      setPending("");
+    }
+  }
+
+  async function submitResolution(event, alert) {
+    event.preventDefault();
+    await changeStatus(alert.alert_id, "resolved", resolutionDraft);
+  }
+
+  async function verifyResolution(alert, decision) {
+    setPending(`${alert.alert_id}:${decision}`);
+    setActionError("");
+    setNotice("");
+    try {
+      await onVerify(alert.alert_id, decision);
+      setNotice(`Alert ${alert.alert_id.slice(0, 8)} ${decision === "approve" ? "verified and closed" : "returned for remediation"}.`);
+    } catch (requestError) {
+      setActionError(requestError.message || "Unable to verify this resolution.");
     } finally {
       setPending("");
     }
@@ -612,33 +693,119 @@ function AlertTriage({ alerts, events, total, alertError, threatError, onTriage 
           <thead><tr><th>Signal</th><th>Source</th><th>Severity</th><th>Risk / confidence</th><th>Status</th><th>Response</th></tr></thead>
           <tbody>
             {alerts.map((alert) => (
-              <tr key={alert.alert_id}>
-                <td><strong>{alert.threat_type}</strong><span className="table-secondary">{alert.target}</span></td>
-                <td className="mono">{alert.source_ip}</td>
-                <td><span className={`severity-pill ${alert.severity}`}>{alert.severity}</span></td>
-                <td><div className="score-cell"><span>{alert.risk_score}%</span><span className="score-track"><i style={{ width: `${alert.risk_score}%` }} /></span></div></td>
-                <td><StatusBadge status={alert.status} /></td>
-                <td>
-                  <div className="triage-actions">
-                    {[
-                      ["acknowledged", "Acknowledge", "ack"],
-                      ["resolved", "Resolve", "resolve"],
-                      ["false_positive", "False positive", "false"],
-                    ].map(([status, label, style]) => (
-                      <button
-                        className={`mini-action ${style}`}
-                        type="button"
-                        key={status}
-                        onClick={() => changeStatus(alert.alert_id, status)}
-                        disabled={Boolean(pending)}
-                        aria-label={`${label} alert ${alert.alert_id}`}
-                      >
-                        {pending === `${alert.alert_id}:${status}` ? <span className="mini-spinner" /> : label}
-                      </button>
-                    ))}
-                  </div>
-                </td>
-              </tr>
+              <React.Fragment key={alert.alert_id}>
+                <tr>
+                  <td><strong>{alert.threat_type}</strong><span className="table-secondary">{alert.target}</span></td>
+                  <td className="mono">{alert.source_ip}</td>
+                  <td><span className={`severity-pill ${alert.severity}`}>{alert.severity}</span></td>
+                  <td><div className="score-cell"><span>{alert.risk_score}%</span><span className="score-track"><i style={{ width: `${alert.risk_score}%` }} /></span></div></td>
+                  <td><StatusBadge status={alert.status} /></td>
+                  <td>
+                    <div className="triage-actions">
+                      {alert.status === "pending_verification" ? (
+                        role === "admin" ? (
+                          <>
+                            <button className="mini-action resolve" type="button" onClick={() => verifyResolution(alert, "approve")} disabled={Boolean(pending)}>
+                              {pending === `${alert.alert_id}:approve` ? <span className="mini-spinner" /> : "Verify & Close"}
+                            </button>
+                            <button className="mini-action false" type="button" onClick={() => verifyResolution(alert, "reject")} disabled={Boolean(pending)}>
+                              {pending === `${alert.alert_id}:reject` ? <span className="mini-spinner" /> : "Reject"}
+                            </button>
+                          </>
+                        ) : <span className="readonly-label">Awaiting admin verification</span>
+                      ) : ["resolved", "false_positive"].includes(alert.status) ? (
+                        <span className="readonly-label">{alert.status === "resolved" ? "Resolution verified" : "Closed as false positive"}</span>
+                      ) : (
+                        <>
+                          <button
+                            className="mini-action ack"
+                            type="button"
+                            onClick={() => changeStatus(alert.alert_id, "acknowledged")}
+                            disabled={Boolean(pending)}
+                          >
+                            {pending === `${alert.alert_id}:acknowledged` ? <span className="mini-spinner" /> : "Acknowledge"}
+                          </button>
+                          <button
+                            className="mini-action resolve"
+                            type="button"
+                            onClick={() => openResolutionForm(alert)}
+                            disabled={Boolean(pending)}
+                          >
+                            Resolve
+                          </button>
+                          <button
+                            className="mini-action false"
+                            type="button"
+                            onClick={() => changeStatus(alert.alert_id, "false_positive")}
+                            disabled={Boolean(pending)}
+                          >
+                            {pending === `${alert.alert_id}:false_positive` ? <span className="mini-spinner" /> : "False positive"}
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+                {resolutionAlertId === alert.alert_id && (
+                  <tr>
+                    <td colSpan={6}>
+                      <form className="triage-actions" onSubmit={(event) => submitResolution(event, alert)}>
+                        <label>
+                          Action type
+                          <select
+                            value={resolutionDraft.actionType}
+                            onChange={(event) => setResolutionDraft((current) => ({ ...current, actionType: event.target.value }))}
+                            required
+                          >
+                            {["IP Blocklisted", "Rate Limit Applied", "DNS Sinkholed", "Patched", "Other"].map((action) => (
+                              <option key={action} value={action}>{action}</option>
+                            ))}
+                          </select>
+                        </label>
+                        <label>
+                          Remediation steps
+                          <textarea
+                            value={resolutionDraft.remediationSteps}
+                            onChange={(event) => setResolutionDraft((current) => ({ ...current, remediationSteps: event.target.value }))}
+                            required
+                            maxLength={5000}
+                            rows={3}
+                          />
+                        </label>
+                        <label>
+                          Evidence / Rule reference
+                          <input
+                            value={resolutionDraft.evidenceRef}
+                            onChange={(event) => setResolutionDraft((current) => ({ ...current, evidenceRef: event.target.value }))}
+                            placeholder="FW-RULE-402"
+                            required
+                            maxLength={500}
+                          />
+                        </label>
+                        <button className="mini-action resolve" type="submit" disabled={Boolean(pending)}>
+                          {pending === `${alert.alert_id}:resolved` ? <span className="mini-spinner" /> : "Submit proof"}
+                        </button>
+                        <button className="mini-action ack" type="button" onClick={() => setResolutionAlertId("")} disabled={Boolean(pending)}>Cancel</button>
+                      </form>
+                    </td>
+                  </tr>
+                )}
+                {alert.resolution && (alert.status === "pending_verification" || alert.resolution.verifiedAt) && (
+                  <tr>
+                    <td colSpan={6}>
+                      <div className="pattern-box">
+                        <strong>{alert.status === "pending_verification" ? "Submitted resolution proof" : "Resolution proof"}</strong>
+                        <div>Action: {alert.resolution.actionType}</div>
+                        <div>Remediation: {alert.resolution.remediationSteps}</div>
+                        <div>Evidence / Rule reference: {alert.resolution.evidenceRef}</div>
+                        {alert.resolution.firewallRule && <div>Firewall rule: <code>{alert.resolution.firewallRule}</code></div>}
+                        <div>Submitted by: {alert.resolution.submittedBy} · {alert.resolution.submittedAt ? new Date(alert.resolution.submittedAt).toLocaleString() : "time unavailable"}</div>
+                        {alert.resolution.verificationNote && <div>Verification note: {alert.resolution.verificationNote}</div>}
+                      </div>
+                    </td>
+                  </tr>
+                )}
+              </React.Fragment>
             ))}
             {events.map((event, index) => (
               <tr className="historical-row" key={event.threat_id ?? event.event_id ?? `event-${index}`}>
@@ -666,22 +833,27 @@ function AlertTriage({ alerts, events, total, alertError, threatError, onTriage 
 
 function StatusBadge({ status }) {
   const normalized = String(status ?? "new").toLowerCase().replaceAll(" ", "_");
-  return <span className={`status-badge status-${normalized}`}>{normalized.replaceAll("_", " ")}</span>;
+  const pendingStyle = normalized === "pending_verification"
+    ? { backgroundColor: "#fff2cc", border: "1px solid #e5b94c", color: "#704b00" }
+    : undefined;
+  return <span className={`status-badge status-${normalized}`} style={pendingStyle}>{normalized.replaceAll("_", " ")}</span>;
 }
 
-function StixFeed({ indicators, alerts, error, onRefresh, refreshing }) {
+function StixFeed({ objects, alerts, error, onRefresh, refreshing }) {
   const [copiedId, setCopiedId] = useState("");
   const [copyError, setCopyError] = useState("");
+  const indicators = objects.filter((object) => object.type === "indicator");
+  const mitigations = objects.filter((object) => object.type === "course-of-action");
   const alertByIndicator = useMemo(
     () => new Map(alerts.map((alert) => [alert.stix_indicator_id, alert])),
     [alerts],
   );
 
-  async function copyIndicator(indicator) {
+  async function copyObject(object) {
     setCopyError("");
     try {
-      await navigator.clipboard.writeText(JSON.stringify(indicator, null, 2));
-      setCopiedId(indicator.id);
+      await navigator.clipboard.writeText(JSON.stringify(object, null, 2));
+      setCopiedId(object.id);
       window.setTimeout(() => setCopiedId(""), 1800);
     } catch {
       setCopyError("Clipboard access is unavailable in this browser.");
@@ -692,7 +864,7 @@ function StixFeed({ indicators, alerts, error, onRefresh, refreshing }) {
     const bundle = {
       type: "bundle",
       id: `bundle--${createUuid()}`,
-      objects: indicators,
+      objects,
     };
     downloadJson(bundle, "federated-telecom-stix-bundle.json");
   }
@@ -702,23 +874,23 @@ function StixFeed({ indicators, alerts, error, onRefresh, refreshing }) {
       <div className="panel-heading">
         <div className="panel-title-wrap">
           <span className="panel-icon panel-icon-blue"><Icon name="shield" /></span>
-          <div><span className="section-kicker">THREAT INTELLIGENCE</span><h2>STIX 2.1 indicator feed</h2></div>
+          <div><span className="section-kicker">THREAT INTELLIGENCE</span><h2>STIX 2.1 intelligence feed</h2></div>
         </div>
-        <button className="button button-secondary export-button" onClick={exportBundle} disabled={!indicators.length} type="button">
+        <button className="button button-secondary export-button" onClick={exportBundle} disabled={!objects.length} type="button">
           <Icon name="download" size={15} />Export bundle
         </button>
       </div>
-      <p className="panel-description">Structured, expiring indicators ready for downstream threat-intelligence exchange.</p>
+      <p className="panel-description">Structured indicators and verified mitigation playbooks ready for downstream threat-intelligence exchange.</p>
       {error && <div className="panel-warning"><Icon name="alert" size={15} />Indicator feed: {error}</div>}
       {copyError && <div className="inline-error" role="alert">{copyError}</div>}
       <div className="stix-feed-meta">
         <span><span className="tiny-dot" /> STIX 2.1 BUNDLE</span><button className="subtle-action" onClick={onRefresh} disabled={refreshing}><Icon name="refresh" size={14} />Refresh</button>
       </div>
-      {!indicators.length ? (
+      {!objects.length ? (
         <div className="empty-state stix-empty">
           <span className="empty-icon"><Icon name="shield" size={20} /></span>
-          <strong>No indicators in feed</strong>
-          <span>Generated indicators will appear here with their expiry and confidence.</span>
+          <strong>No STIX objects in feed</strong>
+          <span>Indicators and verified mitigation playbooks will appear here.</span>
         </div>
       ) : (
         <div className="indicator-list">
@@ -730,7 +902,7 @@ function StixFeed({ indicators, alerts, error, onRefresh, refreshing }) {
               <article className="indicator-card" key={indicator.id}>
                 <div className="indicator-card-top">
                   <div><span className="indicator-type">{(indicator.labels?.[0] ?? "indicator").replaceAll("_", " ")}</span><span className="indicator-id">{indicator.id}</span></div>
-                  <button className="copy-button" onClick={() => copyIndicator(indicator)} type="button">
+                  <button className="copy-button" onClick={() => copyObject(indicator)} type="button">
                     <Icon name={copiedId === indicator.id ? "check" : "copy"} size={14} />
                     {copiedId === indicator.id ? "Copied" : "Copy JSON"}
                   </button>
@@ -745,9 +917,29 @@ function StixFeed({ indicators, alerts, error, onRefresh, refreshing }) {
               </article>
             );
           })}
+          {mitigations.map((mitigation) => (
+            <article className="indicator-card" key={mitigation.id}>
+              <div className="indicator-card-top">
+                <div><span className="indicator-type">VERIFIED MITIGATION</span><span className="indicator-id">{mitigation.id}</span></div>
+                <button className="copy-button" onClick={() => copyObject(mitigation)} type="button">
+                  <Icon name={copiedId === mitigation.id ? "check" : "copy"} size={14} />
+                  {copiedId === mitigation.id ? "Copied" : "Copy JSON"}
+                </button>
+              </div>
+              <p className="indicator-name">{mitigation.name}</p>
+              <div className="pattern-box">
+                <span>REMEDIATION PLAYBOOK</span>
+                <pre className="json-preview">{mitigation.description}</pre>
+              </div>
+              <div className="indicator-properties">
+                <div><span>Verified by</span><strong>{mitigation.x_fti_verification?.verified_by ?? "—"}</strong></div>
+                <div><span>Verified at</span><strong>{mitigation.x_fti_verification?.verified_at ? new Date(mitigation.x_fti_verification.verified_at).toLocaleString() : "—"}</strong></div>
+              </div>
+            </article>
+          ))}
         </div>
       )}
-      <div className="stix-footnote"><Icon name="lock" size={13} /> Indicators are signed on analysis and retain a bounded validity period.</div>
+      <div className="stix-footnote"><Icon name="lock" size={13} /> Indicators are signed on analysis; verified mitigations include resolution proof.</div>
     </section>
   );
 }
