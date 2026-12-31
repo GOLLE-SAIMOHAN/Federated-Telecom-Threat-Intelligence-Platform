@@ -1,111 +1,78 @@
 # Federated Telecom Threat Intelligence Platform
 
-This repository contains a research prototype for privacy-preserving,
-collaborative telecom threat detection using simulated operators, federated
-learning, cyber threat intelligence, and a web dashboard.
+The Federated Telecom Threat Intelligence Platform provides Zero-Trust threat intelligence for telecom operators through scoped operator ingestion and role-protected SOC access. Federated learning shares model updates and sanitized metrics while raw operator datasets stay local, with resulting detections and STIX 2.1 indicators available in the dashboard.
 
-The authoritative requirements are in [`PROJECT_SPEC.md`](PROJECT_SPEC.md).
-This project is not a production telecom network controller or a production
-security platform.
+## Architecture & Live vs. Local Stack
 
-## Repository status
+| Component | What it does | Live vs. local behavior |
+| --- | --- | --- |
+| `backend/` | Hardened Node/Express API with Helmet, a CORS allowlist, rate limiting, Bearer JWT authentication, and per-operator `x-operator-key` ingestion. Provides a STIX 2.1 bundle endpoint, threat analyzer, and alert triage, backed by MongoDB or an in-memory fallback when `MONGO_URI` is unset. | Serves health and SOC API routes; MongoDB persistence is used when configured and reachable. |
+| `frontend/` | Dark SOC React + Vite dashboard with an in-memory JWT session, backend health retries, live KPIs, threat analysis, alert triage, and a STIX 2.1 feed. | Calls the configured backend API; the JWT remains in React state and clears on logout. |
+| `federated-server/` & `operators/` | Coordinator wraps `ml/federated/simulation.py`; four operator configs (`operator_a`–`operator_d`) select scoped API-key environment variables. The reusable client sends sanitized heartbeat or threat aggregates only. | The coordinator runs the local Flower simulation; operator reports contain no raw records or payloads. |
+| `docker/docker-compose.yml` | Local multi-service Compose stack for `mongo`, `backend`, and `frontend`, with an optional `federated` profile for the coordinator. | MongoDB persists in a named volume; the coordinator profile expects prepared files in `data/processed`. |
 
-The local ML experiment set and a read-only React/Express demonstration are
-implemented. The dashboard uses a tracked snapshot derived from the generated
-experiment reports, so it can run without copying raw datasets or model
-binaries into the application. See
-[`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md) for validation results.
+## Quick Start
 
-## Planned structure
-
-- `ml/` — dataset processing, models, evaluation, and experiments
-- `operators/` — isolated simulated operator environments
-- `federated-server/` — Flower coordinator
-- `backend/` — Node.js/Express application API
-- `frontend/` — React dashboard
-- `database/` — MongoDB-related initialization and documentation
-- `docker/` — container-related configuration
-
-## Initial setup
-
-### Python
-
-Use Python 3.11 with the project virtual environment and pinned dependencies:
+Use Node.js 20 or newer. Copy the example environment for local development, then replace the JWT, SOC login, and operator-key placeholders:
 
 ```powershell
-py -3.11 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
+Copy-Item .env.example .env
 ```
 
-### Node.js
+The example `MONGO_URI` uses the Compose hostname `mongo`. For local development, either change it to `mongodb://localhost:27017/federated_telecom` when MongoDB is running locally, or set it to an empty value to use the backend's in-memory fallback.
 
-Install Node.js 20 or newer, then install each JavaScript workspace:
-
-```powershell
-Set-Location backend
-npm ci
-Set-Location ..\frontend
-npm ci
-```
-
-### Run the local demo
+### Local development
 
 Start the backend in one terminal:
 
 ```powershell
 Set-Location backend
+npm ci
 npm start
 ```
 
-Start the frontend in another terminal:
+Start the dashboard in a second terminal:
 
 ```powershell
 Set-Location frontend
-$env:VITE_API_URL = "http://localhost:3000/api"
+npm ci
+$env:VITE_API_URL = "http://localhost:3000"
 npm run dev
 ```
 
-Open `http://localhost:5173`. The backend API is available at
-`http://localhost:3000/api`, including `/health`, `/system/status`,
-`/centralized`, `/federated`, `/experiments`, `/operators`, and the honest
-empty-state threat endpoints.
+Open `http://localhost:5173` and sign in with a user configured in `SOC_USERS` (role `admin` or `analyst`).
 
-## Render deployment
+### Tests and build checks
 
-The root [`render.yaml`](render.yaml) defines separate backend and static
-frontend services. In Render, create a **Blueprint** from this repository and
-review the two services before applying it.
+Run these from the repository root:
 
-For the backend service, verify:
+```powershell
+Set-Location backend
+npm test
 
-- Root Directory: `backend`
-- Runtime: Node
-- Build Command: `npm ci`
-- Start Command: `npm start`
-- Health Check Path: `/api/health`
-- `CORS_ORIGIN`: the exact deployed frontend URL, for example
-  `https://your-frontend.onrender.com`
+Set-Location ..\frontend
+npm run build
 
-For the frontend service, verify:
+Set-Location ..
+python -m py_compile .\federated-server\src\coordinator.py .\operators\operator_client.py
+```
 
-- Root Directory: `frontend`
-- Runtime: Static Site
-- Build Command: `npm ci && npm run build`
-- Publish Directory: `dist`
-- `VITE_API_URL`: the exact deployed backend API base URL, for example
-  `https://your-backend.onrender.com/api`
+### Docker Compose
 
-The Blueprint marks both URL variables as secret dashboard inputs. After
-Render assigns the real service URLs, enter those actual URLs in the
-corresponding service settings and redeploy the frontend after setting
-`VITE_API_URL`. Do not guess or commit Render subdomains. The backend accepts
-`PORT` from Render and binds to `0.0.0.0`; local development continues to use
-`BACKEND_PORT` or port 3000 and the frontend's localhost API fallback.
+From the repository root, start MongoDB, the API, and the Vite dashboard:
 
-## Configuration
+```powershell
+docker compose -f docker/docker-compose.yml up --build
+```
 
-Copy `.env.example` to `.env` for local development. Do not commit `.env` or
-credentials. Configuration values are placeholders until the corresponding
-services are implemented.
+The dashboard is at `http://localhost:5173` and the backend at `http://localhost:3000`. To also run the federated coordinator, use:
+
+```powershell
+docker compose -f docker/docker-compose.yml --profile federated up --build
+```
+
+The coordinator needs the prepared preprocessing artifact, operator partitions, and test data under `data/processed`.
+
+## Security Notes
+
+Replace placeholder secrets in `.env` before deploying; never commit real credentials. The bundled Compose file currently loads `.env.example` directly, so replace its placeholders too or configure the deployment to use your untracked `.env`. Raw datasets stay local to each operator; only federated model updates and sanitized aggregate reports are shared.
