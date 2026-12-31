@@ -375,6 +375,22 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
     }
   });
 
+  app.get("/api/alerts", async (_request, response) => {
+    if (!mongoStore.listAlerts) {
+      response.status(503).json({ error: "Alerts are temporarily unavailable." });
+      return;
+    }
+    try {
+      const alerts = await mongoStore.listAlerts();
+      response.json({ alerts });
+    } catch (error) {
+      logDetection("error", "alert_list_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      response.status(503).json({ error: "Alerts are temporarily unavailable." });
+    }
+  });
+
   app.post("/api/alerts/:id/triage", async (request, response) => {
     const { status, note } = request.body ?? {};
     if (!["acknowledged", "resolved", "false_positive"].includes(status)) {

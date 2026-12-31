@@ -153,6 +153,17 @@ test("supports configured demo login and persists analysis, triage, and STIX in 
   assert.equal(analyzed.body.signature.algorithm, "HMAC-SHA-256");
   assert.ok(Date.parse(analyzed.body.stix_indicator.valid_until) > Date.now());
 
+  await store.createAlert({
+    ...analyzed.body.alert,
+    alert_id: "older-alert",
+    created_at: new Date("2020-01-01T00:00:00.000Z"),
+  });
+  const listedAlerts = await request(featureApp, "/api/alerts");
+  assert.equal(listedAlerts.response.status, 200);
+  assert.equal(listedAlerts.body.alerts.length, 2);
+  assert.equal(listedAlerts.body.alerts[0].alert_id, analyzed.body.alert.alert_id);
+  assert.equal(listedAlerts.body.alerts[1].alert_id, "older-alert");
+
   const triaged = await request(featureApp, `/api/alerts/${analyzed.body.alert.alert_id}/triage`, {
     method: "POST",
     headers: { "content-type": "application/json" },

@@ -467,6 +467,20 @@ export class MongoStore {
     return alert;
   }
 
+  async listAlerts() {
+    this.assertWritable();
+    if (!this.uri) {
+      return this.memory.alerts
+        .map((alert) => structuredClone(alert))
+        .sort((left, right) =>
+          new Date(right.created_at).getTime() - new Date(left.created_at).getTime());
+    }
+    return this.database.collection("alerts")
+      .find({})
+      .sort({ created_at: -1 })
+      .toArray();
+  }
+
   async triageAlert(alertId, { status, note }) {
     this.assertWritable();
     if (!this.uri) {

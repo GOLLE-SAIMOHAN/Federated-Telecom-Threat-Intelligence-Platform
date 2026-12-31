@@ -236,6 +236,7 @@ function Dashboard({ token, role, onLogout }) {
     operators: null,
     threats: null,
     experiments: null,
+    alerts: null,
     stix: null,
   });
   const [panelErrors, setPanelErrors] = useState({});
@@ -257,6 +258,7 @@ function Dashboard({ token, role, onLogout }) {
       ["operators", "/api/operators"],
       ["threats", "/api/threats?limit=50"],
       ["experiments", "/api/experiments"],
+      ["alerts", "/api/alerts"],
       ["stix", "/api/stix/indicators"],
     ];
     const results = await Promise.allSettled(requests.map(([, path]) => api(path)));
@@ -294,8 +296,10 @@ function Dashboard({ token, role, onLogout }) {
       body: JSON.stringify({ status }),
     });
     if (result?.alert) {
-      setGeneratedAlerts((current) => current.map((alert) =>
-        alert.alert_id === result.alert.alert_id ? result.alert : alert));
+      setGeneratedAlerts((current) => [
+        result.alert,
+        ...current.filter((alert) => alert.alert_id !== result.alert.alert_id),
+      ].slice(0, 100));
     }
     return result?.alert;
   }
@@ -307,7 +311,15 @@ function Dashboard({ token, role, onLogout }) {
     snapshot.threats?.total_available_in_local_artifact ??
     historicalEvents.length,
   );
-  const totalAlerts = historicalTotal + generatedAlerts.length;
+  const alerts = useMemo(() => {
+    const seen = new Set();
+    return [...generatedAlerts, ...(snapshot.alerts?.alerts ?? [])].filter((alert) => {
+      if (!alert?.alert_id || seen.has(alert.alert_id)) return false;
+      seen.add(alert.alert_id);
+      return true;
+    });
+  }, [generatedAlerts, snapshot.alerts]);
+  const totalAlerts = historicalTotal + alerts.length;
   const indicators = useMemo(() => {
     const seen = new Set();
     return [...generatedIndicators, ...(snapshot.stix?.objects ?? [])].filter((indicator) => {
@@ -330,7 +342,7 @@ function Dashboard({ token, role, onLogout }) {
         <nav className="side-nav" aria-label="Dashboard sections">
           <a className="side-link active" href="#overview"><span className="nav-icon"><Icon name="globe" /></span>Overview</a>
           <a className="side-link" href="#analyzer"><span className="nav-icon"><Icon name="signal" /></span>Threat analyzer</a>
-          <a className="side-link" href="#alerts"><span className="nav-icon"><Icon name="alert" /></span>Alert triage<span className="nav-count">{generatedAlerts.length}</span></a>
+          <a className="side-link" href="#alerts"><span className="nav-icon"><Icon name="alert" /></span>Alert triage<span className="nav-count">{alerts.length}</span></a>
           <a className="side-link" href="#indicators"><span className="nav-icon"><Icon name="shield" /></span>STIX indicators</a>
         </nav>
         <div className="sidebar-spacer" />
@@ -411,7 +423,7 @@ function Dashboard({ token, role, onLogout }) {
             <ThreatAnalyzer api={api} onResult={addAnalysisResult} />
             <StixFeed
               indicators={indicators}
-              alerts={generatedAlerts}
+              alerts={alerts}
               error={panelErrors.stix}
               onRefresh={loadDashboard}
               refreshing={refreshing}
@@ -419,10 +431,11 @@ function Dashboard({ token, role, onLogout }) {
           </div>
 
           <AlertTriage
-            alerts={generatedAlerts}
+            alerts={alerts}
             events={historicalEvents}
             total={totalAlerts}
-            error={panelErrors.threats}
+            alertError={panelErrors.alerts}
+            threatError={panelErrors.threats}
             onTriage={triageAlert}
           />
 
@@ -561,7 +574,7 @@ function ThreatAnalyzer({ api, onResult }) {
   );
 }
 
-function AlertTriage({ alerts, events, total, error, onTriage }) {
+function AlertTriage({ alerts, events, total, alertError, threatError, onTriage }) {
   const [pending, setPending] = useState("");
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
@@ -590,7 +603,8 @@ function AlertTriage({ alerts, events, total, error, onTriage }) {
         <span className="queue-count">{total.toLocaleString()} <span>signals</span></span>
       </div>
       <p className="panel-description">Triage new analyzer alerts directly. Existing threat-feed events remain read-only because the API does not expose them as triage records.</p>
-      {error && <div className="panel-warning"><Icon name="alert" size={15} />Threat feed: {error}</div>}
+      {alertError && <div className="panel-warning"><Icon name="alert" size={15} />Alert list: {alertError}</div>}
+      {threatError && <div className="panel-warning"><Icon name="alert" size={15} />Threat feed: {threatError}</div>}
       {actionError && <div className="inline-error" role="alert">{actionError}</div>}
       {notice && <div className="inline-success" role="status"><Icon name="check" size={15} />{notice}</div>}
       <div className="table-scroll">
