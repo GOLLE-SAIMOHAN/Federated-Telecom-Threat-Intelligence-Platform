@@ -195,6 +195,18 @@ function isPublicAttackerIPv4(sourceIp) {
     (first === 169 && second === 254) || first >= 224);
 }
 
+function isAllowedSourceIPv4(sourceIp) {
+  if (
+    typeof sourceIp !== "string" ||
+    !/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(sourceIp) ||
+    isIP(sourceIp) !== 4 ||
+    sourceIp.split(".").some((octet) => Number(octet) > 255)
+  ) {
+    return false;
+  }
+  return isPublicAttackerIPv4(sourceIp);
+}
+
 function makeStixMitigation(alert) {
   const createdAt = new Date();
   const timestamp = createdAt.toISOString();
@@ -533,8 +545,13 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
 
   app.post("/api/threats/analyze", async (request, response) => {
     const { source_ip: sourceIp, target, threat_type: threatType, payload } = request.body ?? {};
+    if (!isAllowedSourceIPv4(sourceIp)) {
+      response.status(400).json({
+        error: "source_ip must be a valid public IPv4 address; phone-formatted input and RFC-1918 or loopback addresses are not allowed.",
+      });
+      return;
+    }
     if (
-      typeof sourceIp !== "string" || !isIP(sourceIp) ||
       typeof target !== "string" || !target.trim() || target.length > 2048 ||
       typeof threatType !== "string" || !threatType.trim() || threatType.length > 100 ||
       !Object.hasOwn(request.body ?? {}, "payload") ||

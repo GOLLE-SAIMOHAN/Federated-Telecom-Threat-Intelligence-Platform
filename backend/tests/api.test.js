@@ -128,6 +128,39 @@ test("requires a bearer token for SOC routes", async () => {
   assert.equal(result.response.status, 401);
 });
 
+test("accepts only public IPv4 source indicators", async () => {
+  const store = new MongoStore({ uri: "", databaseName: "source-ip-test" });
+  await store.connect();
+  const sourceIpApp = createApp({ artifacts, mongoStore: store });
+  for (const source_ip of ["+91 987654321", "10.14.22.5"]) {
+    const invalid = await request(sourceIpApp, "/api/threats/analyze", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        source_ip,
+        target: "core-network",
+        threat_type: "ddos",
+        payload: {},
+      }),
+    });
+    assert.equal(invalid.response.status, 400);
+    assert.match(invalid.body.error, /valid public IPv4 address/);
+  }
+
+  const documentationIp = await request(sourceIpApp, "/api/threats/analyze", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      source_ip: "198.51.100.23",
+      target: "core-network",
+      threat_type: "ddos",
+      payload: {},
+    }),
+  });
+  assert.equal(documentationIp.response.status, 201);
+  assert.match(documentationIp.body.stix_indicator.pattern, /198\.51\.100\.23/);
+});
+
 test("supports configured demo login and persists analysis, triage, and STIX in memory", async () => {
   const login = await get("/api/auth/login", {
     method: "POST",

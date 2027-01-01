@@ -124,23 +124,40 @@ function previewPrivacy(value = "") {
   };
 }
 
+function isAllowedPublicIPv4(value) {
+  if (typeof value !== "string" ||
+    !/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(value)) {
+    return false;
+  }
+  const octets = value.split(".").map(Number);
+  if (octets.some((octet) => octet > 255)) return false;
+  const [first, second] = octets;
+  return !(first === 10 || (first === 172 && second >= 16 && second <= 31) ||
+    (first === 192 && second === 168) || first === 127 || first === 0 ||
+    (first === 169 && second === 254) || first >= 224);
+}
+
 function PrivacyPreview({ value }) {
   const result = previewPrivacy(value);
+  const warning = result.redactionCount > 0;
   return (
     <div className="privacy-preview" role="status" style={{
+      display: warning ? "block" : "inline-flex",
+      alignItems: "center",
       marginTop: 6,
-      padding: "7px 9px",
-      border: "1px solid currentColor",
-      borderRadius: 8,
-      color: result.redactionCount ? "var(--warning, #a65d00)" : "var(--success, #16734a)",
+      padding: warning ? "7px 9px" : "3px 8px",
+      border: warning ? "1px solid #b77900" : "1px solid #17633b",
+      borderRadius: warning ? 8 : 999,
+      backgroundColor: warning ? "#fff0c2" : "#17633b",
+      color: warning ? "#664600" : "#ffffff",
       fontSize: 12,
     }}>
       <strong>
-        Privacy Gate: {result.redactionCount
+        Privacy Gate: {warning
           ? `${result.redactionCount} item(s) will be redacted`
           : "Clean"}
       </strong>
-      {result.redactionCount > 0 && (
+      {warning && (
         <div className="privacy-redacted-preview" style={{ marginTop: 4, overflowWrap: "anywhere" }}>
           Preview: {result.preview}
         </div>
@@ -580,7 +597,7 @@ function Dashboard({ token, role, onLogout, theme, onToggleTheme }) {
             />
           )}
           {activeView === "analyzer" && (
-            <ThreatAnalyzer api={api} onResult={addAnalysisResult} />
+            <ThreatAnalyzer api={api} onResult={addAnalysisResult} theme={theme} />
           )}
           {activeView === "triage" && (
             <AlertTriage
@@ -1003,7 +1020,7 @@ function KpiCard({ icon, label, value, detail, tone }) {
   );
 }
 
-function ThreatAnalyzer({ api, onResult }) {
+function ThreatAnalyzer({ api, onResult, theme }) {
   const [form, setForm] = useState({
     source_ip: "198.51.100.23",
     target: "core-network-gateway",
@@ -1021,6 +1038,10 @@ function ThreatAnalyzer({ api, onResult }) {
 
   async function analyze(event) {
     event.preventDefault();
+    if (!isAllowedPublicIPv4(form.source_ip)) {
+      setError("Enter a valid public IPv4 address — phone numbers and internal IPs are blocked.");
+      return;
+    }
     setError("");
     setResult(null);
     setBusy(true);
@@ -1055,6 +1076,10 @@ function ThreatAnalyzer({ api, onResult }) {
     botnet: 88,
     signal_spoofing: 55,
   }[form.threat_type] ?? 50;
+  const sourceIpValid = isAllowedPublicIPv4(form.source_ip);
+  const sanitizedTarget = previewPrivacy(form.target.trim());
+  const sanitizedPayload = previewPrivacy(form.payload);
+  const hasPreviewRedactions = sanitizedTarget.redactionCount + sanitizedPayload.redactionCount > 0;
 
   return (
     <div className="analyzer-layout">
@@ -1072,6 +1097,13 @@ function ThreatAnalyzer({ api, onResult }) {
         <div className="form-row">
           <label>Source IP
             <input name="source_ip" value={form.source_ip} onChange={updateField} required maxLength={45} placeholder="203.0.113.10" />
+            {!sourceIpValid && <span className="field-error" role="alert" style={{
+              display: "block",
+              marginTop: 4,
+              color: theme === "dark" ? "#ff9d9d" : "#a12222",
+              fontSize: 12,
+            }}>Enter a valid public IPv4 address — phone numbers and internal IPs are blocked.</span>}
+            <PrivacyPreview value={form.source_ip} />
           </label>
           <label>Threat type
             <select name="threat_type" value={form.threat_type} onChange={updateField}>
@@ -1088,7 +1120,7 @@ function ThreatAnalyzer({ api, onResult }) {
           <PrivacyPreview value={form.payload} />
         </label>
         {error && <div className="inline-error" role="alert"><Icon name="alert" size={16} />{error}</div>}
-        <button className="button button-primary analyze-button" type="submit" disabled={busy}>
+        <button className="button button-primary analyze-button" type="submit" disabled={busy || !sourceIpValid}>
           {busy ? <span className="spinner" /> : <Icon name="signal" size={17} />}
           {busy ? "Analyzing signal" : "Analyze threat"}
           {!busy && <Icon name="arrow" size={17} />}
@@ -1112,13 +1144,46 @@ function ThreatAnalyzer({ api, onResult }) {
       <PanelHeading kicker="CLIENT-SIDE PREVIEW" title="Signal context" />
       <p className="panel-description">A local preflight view only. The backend remains authoritative for scoring and alert creation.</p>
       <div className="preview-risk">
-        <div className="preview-ring" style={{ "--preview-risk": `${previewRisk}%` }}><strong>{previewRisk}</strong><small>EST.</small></div>
+        <div className="preview-ring-svg" role="img" aria-label={`Risk estimate ${previewRisk} percent`} style={{
+          position: "relative",
+          width: 92,
+          height: 92,
+          flex: "0 0 92px",
+          display: "grid",
+          placeItems: "center",
+        }}>
+          <svg viewBox="0 0 100 100" aria-hidden="true" style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}>
+            <circle cx="50" cy="50" r="43" fill="none" stroke={theme === "dark" ? "#46515c" : "#d6dde2"} strokeWidth="3" />
+            <circle
+              cx="50"
+              cy="50"
+              r="43"
+              fill="none"
+              stroke={theme === "dark" ? "#66e0b0" : "#147d58"}
+              strokeWidth="3"
+              strokeLinecap="round"
+              strokeDasharray={`${2 * Math.PI * 43}`}
+              strokeDashoffset={`${2 * Math.PI * 43 * (1 - previewRisk / 100)}`}
+              transform="rotate(-90 50 50)"
+            />
+          </svg>
+          <span style={{ position: "relative", zIndex: 1, display: "grid", justifyItems: "center", gap: 2 }}>
+            <strong style={{ fontSize: 22, lineHeight: 1 }}>{previewRisk}</strong>
+            <small style={{ fontSize: 9, letterSpacing: "0.08em" }}>EST.</small>
+          </span>
+        </div>
         <div><span className="section-kicker">RISK INDICATOR</span><strong>{form.threat_type.replaceAll("_", " ")}</strong><small>Deterministic server scoring runs on submit.</small></div>
       </div>
       <div className="preview-detail"><span>Source IP</span><code>{form.source_ip || "—"}</code></div>
-      <div className="preview-detail"><span>Target</span><strong>{form.target || "—"}</strong></div>
-      <div className="preview-detail"><span>Payload length</span><strong>{form.payload.length.toLocaleString()} characters</strong></div>
-      <div className="preview-payload">{form.payload || "Payload context preview appears here as you type."}</div>
+      <div className="preview-detail"><span>Target</span><strong>{sanitizedTarget.preview || "—"}</strong></div>
+      <div className="preview-detail"><span>Payload / analyst context</span><strong>{form.payload.length.toLocaleString()} characters</strong></div>
+      <div className="preview-payload" style={{
+        color: theme === "dark" ? "#e8edf3" : "#27343b",
+        backgroundColor: theme === "dark" ? "#202b35" : "#f3f6f8",
+      }}>
+        {hasPreviewRedactions && <small className="preview-sanitized-caption">Preview shows sanitized output</small>}
+        {sanitizedPayload.preview || "Payload context preview appears here as you type."}
+      </div>
       <div className="preview-stix">
         <div className="section-kicker">STIX 2.1 INDICATOR PREVIEW</div>
         {result?.stix_indicator ? (
