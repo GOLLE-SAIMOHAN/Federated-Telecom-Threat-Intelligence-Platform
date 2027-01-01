@@ -108,11 +108,36 @@ function alertForRole(alert, role) {
   return result;
 }
 
+function normalizeOperatorId(value) {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().toLowerCase();
+  const operatorMatch = /^operator[_-]([a-z0-9][a-z0-9-]*)$/.exec(normalized);
+  const operatorId = operatorMatch ? `op-${operatorMatch[1]}` : normalized;
+  const safeId = operatorId.replace(/[^a-z0-9-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 64);
+  return safeId || null;
+}
+
+function requesterOperatorIdForJwt(claims, user) {
+  const role = claims?.role;
+  const claimedId = normalizeOperatorId(user?.operatorId) ??
+    normalizeOperatorId(claims?.operatorId) ??
+    normalizeOperatorId(user?.username) ??
+    normalizeOperatorId(claims?.username);
+  if (claimedId) return claimedId;
+  if (role === "admin") return "hub-admin";
+  return normalizeOperatorId(claims?.sub) ?? "op-a";
+}
+
 function stripPrivateStixFields(value) {
   if (Array.isArray(value)) return value.map(stripPrivateStixFields);
   if (!value || typeof value !== "object") return value;
   return Object.fromEntries(Object.entries(value)
-    .filter(([key]) => !/^privateVault$/i.test(key) && !/^raw(?:Evidence|Target|Remediation)/i.test(key))
+    .filter(([key]) => !/^privateVault$/i.test(key) &&
+      !/^raw(?:Evidence|Target|Remediation)/i.test(key) &&
+      !/^originOperatorId$/i.test(key))
     .map(([key, item]) => [key, stripPrivateStixFields(item)]));
 }
 
@@ -146,8 +171,14 @@ function getSocUsers() {
   if (configuredUsers) {
     const users = JSON.parse(configuredUsers);
     if (!users || typeof users !== "object" || Array.isArray(users)) return null;
-    return Object.fromEntries(Object.entries(users).filter(([, user]) =>
-      user && typeof user.password === "string" && ["admin", "analyst"].includes(user.role)));
+    return Object.fromEntries(Object.entries(users)
+      .filter(([, user]) =>
+        user && typeof user.password === "string" && ["admin", "analyst"].includes(user.role))
+      .map(([username, user]) => [username, {
+        password: user.password,
+        role: user.role,
+        ...(typeof user.operatorId === "string" ? { operatorId: normalizeOperatorId(user.operatorId) } : {}),
+      }]));
   }
   if (!process.env.DEMO_LOGIN_PASSWORD) return null;
   return {
@@ -158,12 +189,167 @@ function getSocUsers() {
 
 function configuredOperatorKeys() {
   const rawKeys = process.env.OPERATOR_API_KEYS;
-  if (!rawKeys) return null;
-  const keys = JSON.parse(rawKeys);
-  if (!keys || typeof keys !== "object" || Array.isArray(keys)) return null;
+  let keys = {};
+  if (rawKeys) {
+    keys = JSON.parse(rawKeys);
+    if (!keys || typeof keys !== "object" || Array.isArray(keys)) return null;
+  }
   const operatorEntries = Object.entries(keys).filter(([operator, key]) =>
-    /^operator_[a-d]$/.test(operator) && typeof key === "string" && key.length > 0);
+    /^(?:operator[_-][a-z0-9][a-z0-9-]*|op-[a-z0-9][a-z0-9-]*)$/i.test(operator) &&
+    typeof key === "string" && key.length > 0);
+  const legacyKey = process.env.OPERATOR_API_KEY;
+  if (typeof legacyKey === "string" && legacyKey.length > 0 &&
+    !operatorEntries.some(([operator]) => normalizeOperatorId(operator) === "op-a")) {
+    operatorEntries.push(["operator_a", legacyKey]);
+  }
   return operatorEntries.length ? operatorEntries : null;
+}
+
+function authenticateFeedConsumer(request, response, next) {
+  const suppliedKey = request.get("x-operator-key");
+  if (typeof suppliedKey === "string" && suppliedKey.length > 0) {
+    try {
+      const keys = configuredOperatorKeys();
+      const matchedOperator = keys?.find(([, key]) => secureEquals(suppliedKey, key))?.[0];
+      if (matchedOperator) {
+        request.requesterOperatorId = normalizeOperatorId(matchedOperator) ?? "op-a";
+        request.authMethod = "operator_key";
+        request.requesterRole = "operator";
+        next();
+        return;
+      }
+    } catch {
+      logDetection("warn", "operator_key_registry_unavailable");
+    }
+  }
+
+  const secret = process.env.JWT_SECRET;
+  const match = /^Bearer ([^\s]+)$/.exec(request.get("authorization") ?? "");
+  if (secret && match) {
+    try {
+      const claims = jwt.verify(match[1], secret, {
+        algorithms: ["HS256"],
+        issuer: "federated-telecom-api",
+        audience: "soc",
+      });
+      if (["admin", "analyst"].includes(claims.role)) {
+        request.auth = claims;
+        request.requesterOperatorId = requesterOperatorIdForJwt(claims, request.user);
+        request.authMethod = "jwt";
+        request.requesterRole = claims.role;
+        next();
+        return;
+      }
+    } catch {
+      // Feed authentication below returns the same response for every invalid credential.
+    }
+  }
+  sendTaxiiJson(response, 401, { error: "Valid feed authentication is required." });
+}
+
+const TAXII_CONTENT_TYPE = "application/taxii+json;version=2.1";
+
+function sendTaxiiJson(response, status, body) {
+  response.status(status);
+  response.setHeader("Content-Type", TAXII_CONTENT_TYPE);
+  response.end(JSON.stringify(body));
+}
+
+const TAXII_COLLECTIONS = [
+  {
+    id: "mitigations",
+    title: "Verified mitigations",
+    description: "Verified course-of-action playbooks and linked mitigates relationships.",
+  },
+  {
+    id: "indicators",
+    title: "Sanitized indicators",
+    description: "Sanitized STIX 2.1 threat indicators.",
+  },
+  {
+    id: "all",
+    title: "All shared intelligence",
+    description: "Combined sanitized indicators, mitigation playbooks, and relationships.",
+  },
+].map((collection) => ({
+  ...collection,
+  can_read: true,
+  can_write: false,
+  media_types: ["application/stix+json;version=2.1"],
+}));
+
+const TLP_RANK = new Map([
+  ["TLP:CLEAR", 0],
+  ["TLP:GREEN", 1],
+  ["TLP:AMBER", 2],
+  ["TLP:AMBER+STRICT", 3],
+  ["TLP:RED", 4],
+]);
+
+function stixTlpLevel(object) {
+  return object?.labels?.find((label) => TLP_RANK.has(label)) ?? "TLP:GREEN";
+}
+
+function stixTimestamp(object) {
+  const timestamps = [object?.created, object?.modified]
+    .map((value) => Date.parse(value))
+    .filter(Number.isFinite);
+  return timestamps.length ? new Date(Math.max(...timestamps)).toISOString() : "1970-01-01T00:00:00.000Z";
+}
+
+function isIsoTimestamp(value) {
+  return typeof value === "string" &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(value) &&
+    Number.isFinite(Date.parse(value));
+}
+
+function taxiiVisibility(objects, requesterOperatorId) {
+  const byId = new Map(objects.filter((object) => object?.id).map((object) => [object.id, object]));
+  const linkedActions = new Map();
+  for (const relationship of objects.filter((object) => object.type === "relationship")) {
+    const action = byId.get(relationship.source_ref);
+    if (action?.type !== "course-of-action") continue;
+    const linked = linkedActions.get(relationship.target_ref) ?? [];
+    linked.push(action);
+    linkedActions.set(relationship.target_ref, linked);
+  }
+
+  const ownSources = (object) => [{
+    origin: normalizeOperatorId(object.originOperatorId) ?? "hub-admin",
+    level: stixTlpLevel(object),
+  }];
+  const baseSources = (object) => {
+    const sources = ownSources(object);
+    if (object.type === "indicator") {
+      for (const action of linkedActions.get(object.id) ?? []) {
+        sources.push(...ownSources(action));
+      }
+    }
+    return sources;
+  };
+  const blocked = new Set();
+  for (const object of objects.filter((entry) => entry.type !== "relationship")) {
+    const sources = baseSources(object);
+    if (sources.some(({ origin, level }) =>
+      level === "TLP:RED" || (TLP_RANK.get(level) > TLP_RANK.get("TLP:GREEN") &&
+        origin !== requesterOperatorId))) {
+      blocked.add(object.id);
+    }
+  }
+  for (const relationship of objects.filter((entry) => entry.type === "relationship")) {
+    const source = byId.get(relationship.source_ref);
+    const target = byId.get(relationship.target_ref);
+    const sources = ownSources(relationship);
+    if (source) sources.push(...baseSources(source));
+    if (target) sources.push(...baseSources(target));
+    if (sources.some(({ origin, level }) =>
+      level === "TLP:RED" || (TLP_RANK.get(level) > TLP_RANK.get("TLP:GREEN") &&
+        origin !== requesterOperatorId)) ||
+      blocked.has(relationship.source_ref) || blocked.has(relationship.target_ref)) {
+      blocked.add(relationship.id);
+    }
+  }
+  return blocked;
 }
 
 function makeStixIndicator({ sourceIp, threatType, target, createdAt }) {
@@ -355,6 +541,10 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
   const app = express();
   app.disable("x-powered-by");
   app.use(helmet());
+  app.use("/taxii2", (_request, response, next) => {
+    response.setHeader("Content-Type", TAXII_CONTENT_TYPE);
+    next();
+  });
   app.use(rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: 100,
@@ -373,6 +563,7 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
     })
     .filter(Boolean);
   app.use(cors({
+    exposedHeaders: ["X-TAXII-Date-Added-First", "X-TAXII-Date-Added-Last"],
     origin(origin, callback) {
       if (!origin) return callback(null, true);
       if (configuredOrigins?.length) {
@@ -391,6 +582,31 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
     type: ["text/csv", "application/csv", "application/octet-stream"],
     limit: uploadLimit,
   }));
+
+  async function recordFetchAudit(request, entry) {
+    if (typeof mongoStore.createFetchAuditLog !== "function") {
+      throw new Error("Fetch access audit is unavailable.");
+    }
+    try {
+      await mongoStore.createFetchAuditLog({
+        timestamp: new Date().toISOString(),
+        channel: entry.channel,
+        endpoint: entry.endpoint ?? request.path,
+        requesterOperatorId: request.requesterOperatorId,
+        authMethod: request.authMethod ?? "jwt",
+        requesterRole: request.requesterRole ?? request.auth?.role,
+        collectionId: entry.collectionId ?? null,
+        filters: entry.filters ?? { added_after: null, matchType: null, limit: null },
+        returnedCount: entry.returnedCount ?? 0,
+        blockedCount: entry.blockedCount ?? 0,
+        returnedIds: entry.returnedIds ?? [],
+        retentionPolicy: "dpdp-1yr-log-retention",
+      });
+    } catch {
+      logDetection("error", "fetch_access_audit_write_failed", { channel: entry.channel });
+      throw new Error("Fetch access audit is temporarily unavailable.");
+    }
+  }
 
   app.get("/api/health", (_request, response) => {
     response.json({ status: "ok", service: "federated-telecom-backend" });
@@ -416,7 +632,10 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
       return;
     }
     const token = jwt.sign(
-      { role: account.role },
+      {
+        role: account.role,
+        ...(account.operatorId ? { operatorId: account.operatorId } : {}),
+      },
       secret,
       {
         algorithm: "HS256",
@@ -447,6 +666,9 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
       });
       return;
     }
+    request.requesterOperatorId = normalizeOperatorId(matchedOperator) ?? "op-a";
+    request.authMethod = "operator_key";
+    request.requesterRole = "operator";
     if (!request.body || typeof request.body !== "object" || Array.isArray(request.body)) {
       response.status(400).json({ error: "A JSON report object is required." });
       return;
@@ -492,10 +714,151 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
         response.status(403).json({ error: "Insufficient role." });
         return;
       }
+      request.requesterOperatorId = requesterOperatorIdForJwt(request.auth, request.user);
+      request.authMethod = "jwt";
+      request.requesterRole = request.auth.role;
       next();
     } catch {
       response.status(401).json({ error: "Invalid or expired Bearer token." });
     }
+  });
+
+  app.use("/taxii2", authenticateFeedConsumer);
+
+  app.get(["/taxii2", "/taxii2/"], (_request, response) => {
+    sendTaxiiJson(response, 200, {
+      title: "Federated Telecom Threat Intelligence TAXII API",
+      description: "Read-only TAXII 2.1 access to privacy-preserving threat intelligence.",
+      default: "/taxii2/fti/",
+      api_roots: ["/taxii2/fti/"],
+    });
+  });
+
+  app.get("/taxii2/fti/", (_request, response) => {
+    sendTaxiiJson(response, 200, {
+      title: "Federated Telecom Threat Intelligence API Root",
+      description: "Read-only STIX 2.1 collections for authorized operators.",
+      versions: [TAXII_CONTENT_TYPE],
+      max_content_length: 10485760,
+    });
+  });
+
+  app.get("/taxii2/fti/collections/", (_request, response) => {
+    sendTaxiiJson(response, 200, { collections: TAXII_COLLECTIONS });
+  });
+
+  app.get("/taxii2/fti/collections/:id/objects/", async (request, response) => {
+    const collectionId = request.params.id;
+    const queryMatch = request.query["match[type]"] ?? request.query.match?.type;
+    const addedAfter = request.query.added_after;
+    const rawLimit = request.query.limit;
+    const rawNext = request.query.next;
+    const requestedTypes = typeof queryMatch === "string"
+      ? queryMatch.split(",").map((type) => type.trim())
+      : [];
+    const validMatchType = requestedTypes.length > 0 &&
+      requestedTypes.every((type) => ["indicator", "course-of-action", "relationship"].includes(type));
+    const matchType = validMatchType ? requestedTypes.join(",") : null;
+    const parsedLimit = rawLimit === undefined ? 50 :
+      typeof rawLimit === "string" && /^\d+$/.test(rawLimit) ? Number(rawLimit) : null;
+    const filters = {
+      added_after: isIsoTimestamp(addedAfter) ? addedAfter : null,
+      matchType,
+      limit: parsedLimit !== null && parsedLimit >= 1 && parsedLimit <= 100 ? parsedLimit : null,
+    };
+    let auditAttempted = false;
+    const auditTaxii = (returnedCount, blockedCount, returnedIds = []) => {
+      auditAttempted = true;
+      return recordFetchAudit(request, {
+        channel: "taxii2",
+        endpoint: "/taxii2/fti/collections/:id/objects/",
+        collectionId: TAXII_COLLECTIONS.some((collection) => collection.id === collectionId)
+          ? collectionId
+          : null,
+        filters,
+        returnedCount,
+        blockedCount,
+        returnedIds,
+      });
+    };
+
+    try {
+      if (!TAXII_COLLECTIONS.some((collection) => collection.id === collectionId)) {
+        await auditTaxii(0, 0);
+        sendTaxiiJson(response, 404, { error: "TAXII collection not found." });
+        return;
+      }
+      if (
+        rawLimit !== undefined && (parsedLimit === null || parsedLimit < 1 || parsedLimit > 100) ||
+        rawNext !== undefined && (typeof rawNext !== "string" || !/^\d+$/.test(rawNext) ||
+          !Number.isSafeInteger(Number(rawNext))) ||
+        addedAfter !== undefined && !isIsoTimestamp(addedAfter) ||
+        queryMatch !== undefined && (typeof queryMatch !== "string" ||
+          !queryMatch.trim() || !validMatchType)
+      ) {
+        await auditTaxii(0, 0);
+        sendTaxiiJson(response, 400, {
+          error: "added_after must be an ISO-8601 timestamp, match[type] a comma-separated type list, limit 1-100, and next a non-negative offset.",
+        });
+        return;
+      }
+      if (!mongoStore.listStixIndicators) {
+        await auditTaxii(0, 0);
+        sendTaxiiJson(response, 503, { error: "TAXII objects are temporarily unavailable." });
+        return;
+      }
+
+      const allObjects = await mongoStore.listStixIndicators();
+      const blocked = taxiiVisibility(allObjects, request.requesterOperatorId);
+      const collectionTypes = collectionId === "mitigations"
+        ? new Set(["course-of-action", "relationship"])
+        : collectionId === "indicators"
+          ? new Set(["indicator"])
+          : new Set(["indicator", "course-of-action", "relationship"]);
+      const matchedTypes = matchType
+        ? new Set(matchType.split(","))
+        : null;
+      const afterMillis = addedAfter === undefined ? null : Date.parse(addedAfter);
+      const candidates = allObjects.filter((object) =>
+        collectionTypes.has(object.type) &&
+        (!matchedTypes || matchedTypes.has(object.type)) &&
+        (afterMillis === null || Date.parse(stixTimestamp(object)) > afterMillis));
+      const visible = candidates
+        .filter((object) => !blocked.has(object.id))
+        .sort((left, right) =>
+          stixTimestamp(left).localeCompare(stixTimestamp(right)) ||
+          String(left.id).localeCompare(String(right.id)));
+      const blockedCount = candidates.length - visible.length;
+      const limit = parsedLimit ?? 50;
+      const offset = rawNext === undefined ? 0 : Number(rawNext);
+      const page = visible.slice(offset, offset + limit);
+      const more = offset + page.length < visible.length;
+      if (page.length) {
+        response.setHeader("X-TAXII-Date-Added-First", stixTimestamp(page[0]));
+        response.setHeader("X-TAXII-Date-Added-Last", stixTimestamp(page[page.length - 1]));
+      }
+      const sharedObjects = page.map(stripPrivateStixFields);
+      await auditTaxii(sharedObjects.length, blockedCount, sharedObjects.map((object) => object.id));
+      sendTaxiiJson(response, 200, {
+        more,
+        ...(more ? { next: String(offset + page.length) } : {}),
+        objects: sharedObjects,
+      });
+    } catch (error) {
+      if (!auditAttempted) {
+        try {
+          await auditTaxii(0, 0);
+        } catch {
+          // The response remains unavailable when either the feed or its audit store fails.
+        }
+      }
+      logDetection("error", "taxii_objects_fetch_failed", { collectionId });
+      sendTaxiiJson(response, 503, { error: "TAXII objects are temporarily unavailable." });
+    }
+  });
+
+  app.use("/taxii2", (_request, response) => {
+    sendTaxiiJson(response, 404, { error: "TAXII endpoint not found." });
   });
 
   app.get("/api/system/status", (_request, response) => {
@@ -589,6 +952,7 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
         rawRemediationSteps: null,
         submittedByOperator: null,
         submittedBy: null,
+        originOperatorId: request.requesterOperatorId,
       },
     };
     const indicator = makeStixIndicator({
@@ -606,7 +970,7 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
 
     try {
       const savedAlert = await mongoStore.createAlert(alert);
-      await mongoStore.createStixIndicator(indicator, signature);
+      await mongoStore.createStixIndicator(indicator, signature, request.requesterOperatorId);
       response.status(201).json({
         alert: alertForRole(savedAlert ?? alert, request.auth.role),
         stix_indicator: indicator,
@@ -634,6 +998,50 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
         error: error instanceof Error ? error.message : String(error),
       });
       response.status(503).json({ error: "Alerts are temporarily unavailable." });
+    }
+  });
+
+  app.get("/api/audit/fetches", async (request, response) => {
+    const rawLimit = request.query.limit;
+    if (rawLimit !== undefined && (typeof rawLimit !== "string" || !/^\d+$/.test(rawLimit) ||
+      Number(rawLimit) < 1)) {
+      response.status(400).json({ error: "limit must be a positive integer." });
+      return;
+    }
+    const limit = Math.min(Number(rawLimit ?? 50), 200);
+    if (!mongoStore.listFetchAuditLogs) {
+      response.status(503).json({ error: "Fetch audit records are temporarily unavailable." });
+      return;
+    }
+    try {
+      const records = await mongoStore.listFetchAuditLogs({
+        limit,
+        requesterOperatorId: request.requesterOperatorId,
+        requesterRole: request.auth.role,
+      });
+      response.json({
+        fetches: records.map((record) => ({
+          id: record.id,
+          timestamp: record.timestamp,
+          channel: record.channel,
+          endpoint: record.endpoint,
+          requesterOperatorId: record.requesterOperatorId,
+          authMethod: record.authMethod,
+          requesterRole: record.requesterRole,
+          collectionId: record.collectionId ?? null,
+          filters: {
+            added_after: record.filters?.added_after ?? null,
+            matchType: record.filters?.matchType ?? null,
+            limit: record.filters?.limit ?? null,
+          },
+          returnedCount: record.returnedCount,
+          blockedCount: record.blockedCount,
+          returnedIds: Array.isArray(record.returnedIds) ? record.returnedIds.slice(0, 50) : [],
+          retentionPolicy: record.retentionPolicy,
+        })),
+      });
+    } catch {
+      response.status(503).json({ error: "Fetch audit records are temporarily unavailable." });
     }
   });
 
@@ -715,8 +1123,9 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
           rawEvidenceRef,
           rawTarget: currentAlert.privateVault?.rawTarget ?? currentAlert.target,
           rawRemediationSteps,
-          submittedByOperator: request.auth.operator ?? null,
+          submittedByOperator: request.requesterOperatorId,
           submittedBy: request.auth.sub,
+          originOperatorId: request.requesterOperatorId,
         };
         sharedProof = {
           evidenceHash,
@@ -762,6 +1171,7 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
           alertId: alert.alert_id,
           courseOfAction,
           relationship,
+          originOperatorId: alert.privateVault?.originOperatorId ?? request.requesterOperatorId,
         });
         mitigation = { course_of_action: courseOfAction, relationship };
       }
@@ -814,6 +1224,7 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
           alertId: alert.alert_id,
           courseOfAction,
           relationship,
+          originOperatorId: alert.privateVault?.originOperatorId ?? request.requesterOperatorId,
         });
         response.json({
           alert: alertForRole(alert, request.auth.role),
@@ -841,9 +1252,21 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
 
   app.get(["/api/stix/indicators", "/api/stix/bundle"], async (request, response) => {
     if (!mongoStore.listStixIndicators) {
+      if (request.path === "/api/stix/bundle") {
+        try {
+          await recordFetchAudit(request, {
+            channel: "stix_bundle_export",
+            filters: { added_after: null, matchType: null, limit: null },
+          });
+        } catch {
+          response.status(503).json({ error: "Fetch access audit is temporarily unavailable." });
+          return;
+        }
+      }
       response.status(503).json({ error: "STIX indicators are temporarily unavailable." });
       return;
     }
+    let exportAuditAttempted = false;
     try {
       const indicators = await mongoStore.listStixIndicators();
       const includeRestricted = request.query.includeRestricted === "true" &&
@@ -860,7 +1283,7 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
           !(object.type === "course-of-action" && restrictedIds.has(object.id)) &&
           !(object.type === "relationship" && restrictedIds.has(object.source_ref)))
         .map(stripPrivateStixFields);
-      response.json({
+      const bundle = {
         type: "bundle",
         id: `bundle--${randomUUID()}`,
         objects: sharedObjects,
@@ -869,8 +1292,33 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
           exportedAt: new Date().toISOString(),
           standard: "STIX 2.1 / CACAO 2.0 / OpenC2 1.0 / TLP 2.0",
         },
-      });
+      };
+      if (request.path === "/api/stix/bundle") {
+        exportAuditAttempted = true;
+        await recordFetchAudit(request, {
+          channel: "stix_bundle_export",
+          filters: { added_after: null, matchType: null, limit: null },
+          returnedCount: sharedObjects.length,
+          blockedCount: excludedRestrictedCount,
+          returnedIds: sharedObjects.map((object) => object.id),
+        });
+      }
+      response.json(bundle);
     } catch (error) {
+      if (request.path === "/api/stix/bundle" && !exportAuditAttempted) {
+        try {
+          await recordFetchAudit(request, {
+            channel: "stix_bundle_export",
+            filters: { added_after: null, matchType: null, limit: null },
+          });
+        } catch {
+          // A failed audit write also prevents a successful export response.
+        }
+      }
+      if (error?.message === "Fetch access audit is temporarily unavailable.") {
+        response.status(503).json({ error: error.message });
+        return;
+      }
       logDetection("error", "stix_indicator_list_failed", {
         error: error instanceof Error ? error.message : String(error),
       });
@@ -888,6 +1336,14 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
         courseOfAction = (await mongoStore.listStixIndicators())
           .find((object) => object.type === "course-of-action" && object.id === request.body.id) ?? null;
       } catch (error) {
+        try {
+          await recordFetchAudit(request, {
+            channel: "verify_playbook",
+            filters: { added_after: null, matchType: null, limit: null },
+          });
+        } catch {
+          // Preserve the lookup failure response; audit failures are not exposed.
+        }
         logDetection("error", "stix_playbook_lookup_failed", {
           error: error instanceof Error ? error.message : String(error),
         });
@@ -909,6 +1365,18 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
         .update(stableStringify(mitigationSignatureInput(courseOfAction)))
         .digest("hex");
       valid = secureEquals(verification.signature, expected);
+    }
+    try {
+      await recordFetchAudit(request, {
+        channel: "verify_playbook",
+        filters: { added_after: null, matchType: null, limit: null },
+        returnedCount: courseOfAction ? 1 : 0,
+        blockedCount: 0,
+        returnedIds: courseOfAction?.id ? [courseOfAction.id] : [],
+      });
+    } catch {
+      response.status(503).json({ error: "Playbook verification is temporarily unavailable." });
+      return;
     }
     response.json({ valid, algorithm: "HMAC-SHA256", checkedAt: new Date().toISOString() });
   });

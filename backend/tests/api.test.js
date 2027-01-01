@@ -19,6 +19,11 @@ const analystToken = jwt.sign(
   process.env.JWT_SECRET,
   { subject: "test-analyst", issuer: "federated-telecom-api", audience: "soc" },
 );
+const operatorAToken = jwt.sign(
+  { role: "analyst", operatorId: "op-a" },
+  process.env.JWT_SECRET,
+  { subject: "operator-a-analyst", issuer: "federated-telecom-api", audience: "soc" },
+);
 
 const artifacts = {
   centralized: { model: "RandomForestClassifier", metrics: { accuracy: 0.9 } },
@@ -101,6 +106,44 @@ async function request(appInstance, path, options = {}) {
 
 async function get(path, options) {
   return request(app, path, options);
+}
+
+async function createOwnedMitigation(appInstance, token, tlpLevel, suffix) {
+  const analyzed = await request(appInstance, "/api/threats/analyze", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      source_ip: "198.51.100.23",
+      target: `operator-a-${suffix}`,
+      threat_type: "ddos",
+      payload: { sample: suffix },
+    }),
+    token,
+  });
+  assert.equal(analyzed.response.status, 201);
+  const pending = await request(appInstance, `/api/alerts/${analyzed.body.alert.alert_id}/triage`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      status: "pending_verification",
+      resolution: {
+        actionType: "IP Blocklisted",
+        remediationSteps: "Block the source at the edge.",
+        evidenceRef: `proof-${suffix}`,
+        tlpLevel,
+        shareAnonymized: true,
+      },
+    }),
+    token,
+  });
+  assert.equal(pending.response.status, 200);
+  const approved = await request(appInstance, `/api/alerts/${analyzed.body.alert.alert_id}/verify`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ decision: "approve" }),
+  });
+  assert.equal(approved.response.status, 200);
+  return approved.body.course_of_action;
 }
 
 test("serves health and actual federated data", async () => {
@@ -453,6 +496,225 @@ test("accepts operator reports only with a configured operator key", async () =>
   delete process.env.OPERATOR_API_KEYS;
   assert.equal(result.response.status, 201);
   assert.equal(result.body.report.operator, "operator_a");
+});
+
+test("protects TAXII discovery and collection metadata with feed authentication", async () => {
+  const previousKeys = process.env.OPERATOR_API_KEYS;
+  const previousSingleKey = process.env.OPERATOR_API_KEY;
+  process.env.OPERATOR_API_KEYS = JSON.stringify({
+    operator_a: "taxii-op-a-test-key",
+    operator_b: "taxii-op-b-test-key",
+  });
+  delete process.env.OPERATOR_API_KEY;
+  try {
+    const store = new MongoStore({ uri: "", databaseName: "taxii-discovery-test" });
+    await store.connect();
+    const taxiiApp = createApp({ artifacts, mongoStore: store });
+    const unauthenticated = await request(taxiiApp, "/taxii2/", { auth: false });
+    assert.equal(unauthenticated.response.status, 401);
+    assert.match(unauthenticated.response.headers.get("content-type"), /application\/taxii\+json;version=2\.1/);
+
+    const discovery = await request(taxiiApp, "/taxii2/", {
+      auth: false,
+      headers: { "x-operator-key": "taxii-op-a-test-key" },
+    });
+    assert.equal(discovery.response.status, 200);
+    assert.equal(discovery.response.headers.get("content-type"), "application/taxii+json;version=2.1");
+    assert.equal(discovery.body.default, "/taxii2/fti/");
+    assert.deepEqual(discovery.body.api_roots, ["/taxii2/fti/"]);
+
+    const jwtDiscovery = await request(taxiiApp, "/taxii2/", { token: analystToken });
+    assert.equal(jwtDiscovery.response.status, 200);
+    assert.equal(jwtDiscovery.body.default, "/taxii2/fti/");
+
+    const collections = await request(taxiiApp, "/taxii2/fti/collections/", {
+      headers: { "x-operator-key": "taxii-op-a-test-key" },
+    });
+    assert.deepEqual(
+      collections.body.collections.map((collection) => collection.id),
+      ["mitigations", "indicators", "all"],
+    );
+    assert.ok(collections.body.collections.every((collection) =>
+      collection.can_read && !collection.can_write &&
+      collection.media_types.includes("application/stix+json;version=2.1")));
+  } finally {
+    if (previousKeys === undefined) delete process.env.OPERATOR_API_KEYS;
+    else process.env.OPERATOR_API_KEYS = previousKeys;
+    if (previousSingleKey === undefined) delete process.env.OPERATOR_API_KEY;
+    else process.env.OPERATOR_API_KEY = previousSingleKey;
+  }
+});
+
+test("enforces cross-operator and same-operator TLP isolation on TAXII pulls", async () => {
+  const previousKeys = process.env.OPERATOR_API_KEYS;
+  const previousSingleKey = process.env.OPERATOR_API_KEY;
+  process.env.OPERATOR_API_KEYS = JSON.stringify({
+    operator_a: "taxii-owner-op-a-secret",
+    operator_b: "taxii-peer-op-b-secret",
+  });
+  delete process.env.OPERATOR_API_KEY;
+  try {
+    const store = new MongoStore({ uri: "", databaseName: "taxii-isolation-test" });
+    await store.connect();
+    const taxiiApp = createApp({ artifacts, mongoStore: store });
+    const mitigations = [];
+    for (const tlpLevel of ["TLP:GREEN", "TLP:AMBER", "TLP:AMBER+STRICT", "TLP:RED"]) {
+      mitigations.push(await createOwnedMitigation(taxiiApp, operatorAToken, tlpLevel, tlpLevel));
+    }
+
+    const peerPull = await request(
+      taxiiApp,
+      "/taxii2/fti/collections/mitigations/objects/?includeRestricted=true",
+      { auth: false, headers: { "x-operator-key": "taxii-peer-op-b-secret" } },
+    );
+    assert.equal(peerPull.response.status, 200);
+    const peerCourses = peerPull.body.objects.filter((object) => object.type === "course-of-action");
+    assert.deepEqual(peerCourses.map((object) => object.labels[0]), ["TLP:GREEN"]);
+    assert.equal(peerPull.body.objects.some((object) => "privateVault" in object), false);
+    assert.equal(peerPull.body.objects.some((object) => "originOperatorId" in object), false);
+    assert.equal(peerCourses[0].x_fti_verification.originLabel, "Verified Peer Operator");
+    const peerRelationships = peerPull.body.objects.filter((object) => object.type === "relationship");
+    assert.deepEqual(peerRelationships.map((object) => object.source_ref), [peerCourses[0].id]);
+    assert.equal(peerPull.body.objects.some((object) =>
+      object.type === "relationship" &&
+      !peerPull.body.objects.some((candidate) => candidate.id === object.source_ref)), false);
+
+    const ownerPull = await request(
+      taxiiApp,
+      "/taxii2/fti/collections/mitigations/objects/",
+      { auth: false, headers: { "x-operator-key": "taxii-owner-op-a-secret" } },
+    );
+    const ownerLevels = ownerPull.body.objects
+      .filter((object) => object.type === "course-of-action")
+      .map((object) => object.labels[0])
+      .sort();
+    assert.deepEqual(ownerLevels, ["TLP:AMBER", "TLP:AMBER+STRICT", "TLP:GREEN"]);
+    assert.equal(ownerPull.body.objects.some((object) =>
+      object.type === "relationship" &&
+      object.source_ref === mitigations[3].id), false);
+  } finally {
+    if (previousKeys === undefined) delete process.env.OPERATOR_API_KEYS;
+    else process.env.OPERATOR_API_KEYS = previousKeys;
+    if (previousSingleKey === undefined) delete process.env.OPERATOR_API_KEY;
+    else process.env.OPERATOR_API_KEY = previousSingleKey;
+  }
+});
+
+test("filters and paginates TAXII envelopes deterministically", async () => {
+  const previousKeys = process.env.OPERATOR_API_KEYS;
+  const previousSingleKey = process.env.OPERATOR_API_KEY;
+  process.env.OPERATOR_API_KEYS = JSON.stringify({ operator_a: "taxii-pagination-key" });
+  delete process.env.OPERATOR_API_KEY;
+  try {
+    const store = new MongoStore({ uri: "", databaseName: "taxii-pagination-test" });
+    await store.connect();
+    const taxiiApp = createApp({ artifacts, mongoStore: store });
+    const first = await createOwnedMitigation(taxiiApp, operatorAToken, "TLP:GREEN", "page-one");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const second = await createOwnedMitigation(taxiiApp, operatorAToken, "TLP:GREEN", "page-two");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const third = await createOwnedMitigation(taxiiApp, operatorAToken, "TLP:GREEN", "page-three");
+    const headers = { "x-operator-key": "taxii-pagination-key" };
+    const firstPage = await request(
+      taxiiApp,
+      "/taxii2/fti/collections/mitigations/objects/?match%5Btype%5D=course-of-action&limit=1",
+      { auth: false, headers },
+    );
+    assert.equal(firstPage.body.objects.length, 1);
+    assert.equal(firstPage.body.more, true);
+    assert.equal(firstPage.body.objects[0].id, first.id);
+    assert.ok(firstPage.body.next);
+    assert.ok(firstPage.response.headers.get("X-TAXII-Date-Added-First"));
+    assert.ok(firstPage.response.headers.get("X-TAXII-Date-Added-Last"));
+
+    const secondPage = await request(
+      taxiiApp,
+      `/taxii2/fti/collections/mitigations/objects/?match%5Btype%5D=course-of-action&limit=1&next=${firstPage.body.next}`,
+      { auth: false, headers },
+    );
+    assert.equal(secondPage.body.objects[0].id, second.id);
+    assert.equal(secondPage.body.more, true);
+
+    const incremental = await request(
+      taxiiApp,
+      `/taxii2/fti/collections/mitigations/objects/?added_after=${encodeURIComponent(first.created)}&match%5Btype%5D=course-of-action&limit=10`,
+      { auth: false, headers },
+    );
+    assert.deepEqual(incremental.body.objects.map((object) => object.id), [second.id, third.id]);
+  } finally {
+    if (previousKeys === undefined) delete process.env.OPERATOR_API_KEYS;
+    else process.env.OPERATOR_API_KEYS = previousKeys;
+    if (previousSingleKey === undefined) delete process.env.OPERATOR_API_KEY;
+    else process.env.OPERATOR_API_KEY = previousSingleKey;
+  }
+});
+
+test("persists scoped fetch audit entries for TAXII, exports, and signature checks", async () => {
+  const previousKeys = process.env.OPERATOR_API_KEYS;
+  const previousSingleKey = process.env.OPERATOR_API_KEY;
+  process.env.OPERATOR_API_KEYS = JSON.stringify({
+    operator_a: "taxii-audit-op-a-secret",
+    operator_b: "taxii-audit-op-b-secret",
+  });
+  delete process.env.OPERATOR_API_KEY;
+  try {
+    const store = new MongoStore({ uri: "", databaseName: "taxii-audit-test" });
+    await store.connect();
+    const taxiiApp = createApp({ artifacts, mongoStore: store });
+    const green = await createOwnedMitigation(taxiiApp, operatorAToken, "TLP:GREEN", "audit-green");
+    await createOwnedMitigation(taxiiApp, operatorAToken, "TLP:AMBER", "audit-amber");
+    await createOwnedMitigation(taxiiApp, operatorAToken, "TLP:RED", "audit-red");
+
+    const pull = await request(taxiiApp, "/taxii2/fti/collections/mitigations/objects/?limit=20", {
+      auth: false,
+      headers: { "x-operator-key": "taxii-audit-op-b-secret" },
+    });
+    assert.equal(pull.body.objects.filter((object) => object.type === "course-of-action").length, 1);
+    assert.equal(pull.body.objects.find((object) => object.type === "course-of-action").id, green.id);
+    const bundle = await request(taxiiApp, "/api/stix/bundle");
+    assert.equal(bundle.response.status, 200);
+    const verified = await request(taxiiApp, "/api/stix/verify-playbook", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: green.id }),
+    });
+    assert.equal(verified.body.valid, true);
+
+    const adminAudit = await request(taxiiApp, "/api/audit/fetches?limit=200");
+    const fetches = adminAudit.body.fetches;
+    const taxiiFetch = fetches.find((entry) => entry.channel === "taxii2");
+    const bundleExport = fetches.find((entry) => entry.channel === "stix_bundle_export");
+    const signatureCheck = fetches.find((entry) => entry.channel === "verify_playbook");
+    assert.ok(taxiiFetch);
+    assert.equal(taxiiFetch.requesterOperatorId, "op-b");
+    assert.equal(taxiiFetch.returnedCount, pull.body.objects.length);
+    assert.equal(taxiiFetch.blockedCount, 4);
+    assert.ok(bundleExport);
+    assert.equal(bundleExport.returnedCount, bundle.body.objects.length);
+    assert.equal(bundleExport.blockedCount, 2);
+    assert.ok(signatureCheck);
+    assert.equal(signatureCheck.returnedIds[0], green.id);
+    assert.ok(fetches.every((entry) => entry.retentionPolicy === "dpdp-1yr-log-retention"));
+    assert.doesNotMatch(JSON.stringify(adminAudit.body), /taxii-audit-op-[ab]-secret/);
+
+    await request(taxiiApp, "/taxii2/fti/collections/mitigations/objects/?limit=20", {
+      auth: false,
+      headers: { "x-operator-key": "taxii-audit-op-a-secret" },
+    });
+    const analystAudit = await request(taxiiApp, "/api/audit/fetches?limit=200", {
+      token: operatorAToken,
+    });
+    assert.ok(analystAudit.body.fetches.length > 0);
+    assert.ok(analystAudit.body.fetches.every((entry) =>
+      entry.requesterOperatorId === "op-a"));
+    assert.equal(analystAudit.body.fetches.some((entry) =>
+      entry.requesterOperatorId === "op-b"), false);
+  } finally {
+    if (previousKeys === undefined) delete process.env.OPERATOR_API_KEYS;
+    else process.env.OPERATOR_API_KEYS = previousKeys;
+    if (previousSingleKey === undefined) delete process.env.OPERATOR_API_KEY;
+    else process.env.OPERATOR_API_KEY = previousSingleKey;
+  }
 });
 
 test("returns an honest empty threat list when no events are available", async () => {

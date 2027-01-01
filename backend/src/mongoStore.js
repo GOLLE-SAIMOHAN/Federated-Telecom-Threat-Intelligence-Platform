@@ -118,6 +118,7 @@ export class MongoStore {
       detectionEvents: [],
       indicators: [],
       mitigations: [],
+      fetchAudits: [],
       iocs: [],
       operatorReports: [],
     };
@@ -554,12 +555,13 @@ export class MongoStore {
     return updatedAlert;
   }
 
-  async createStixMitigation({ alertId, courseOfAction, relationship }) {
+  async createStixMitigation({ alertId, courseOfAction, relationship, originOperatorId }) {
     this.assertWritable();
     const stored = {
       alert_id: alertId,
       course_of_action: structuredClone(courseOfAction),
       relationship: relationship ? structuredClone(relationship) : null,
+      originOperatorId: originOperatorId ?? null,
     };
     if (!this.uri) {
       const index = this.memory.mitigations.findIndex((record) => record.alert_id === alertId);
@@ -573,48 +575,109 @@ export class MongoStore {
     return stored;
   }
 
-  async createStixIndicator(indicator, signature) {
+  async createStixIndicator(indicator, signature, originOperatorId) {
     this.assertWritable();
     if (!this.uri) {
       const existing = this.memory.indicators.findIndex(
         (record) => record.indicator.id === indicator.id,
       );
-      const stored = { indicator: structuredClone(indicator), signature };
+      const stored = {
+        indicator: structuredClone(indicator),
+        signature,
+        originOperatorId: originOperatorId ?? null,
+      };
       if (existing === -1) appendBounded(this.memory.indicators, stored);
       else this.memory.indicators[existing] = stored;
       return structuredClone(stored);
     }
     const collection = this.database.collection("stix_indicators");
     await collection.createIndex({ "indicator.id": 1 }, { unique: true });
-    const stored = { indicator, signature };
+    const stored = { indicator, signature, originOperatorId: originOperatorId ?? null };
     await collection.replaceOne({ "indicator.id": indicator.id }, stored, { upsert: true });
     return stored;
   }
 
   async listStixIndicators() {
     this.assertWritable();
+    const withOrigin = (object, originOperatorId) => ({
+      ...structuredClone(object),
+      ...(originOperatorId ? { originOperatorId } : {}),
+    });
     if (!this.uri) {
       return [
-        ...this.memory.indicators.map(({ indicator }) => structuredClone(indicator)),
-        ...this.memory.mitigations.flatMap(({ course_of_action, relationship }) =>
-          [course_of_action, relationship].filter(Boolean).map((object) => structuredClone(object))),
+        ...this.memory.indicators.map(({ indicator, originOperatorId }) =>
+          withOrigin(indicator, originOperatorId)),
+        ...this.memory.mitigations.flatMap(({ course_of_action, relationship, originOperatorId }) =>
+          [course_of_action, relationship].filter(Boolean)
+            .map((object) => withOrigin(object, originOperatorId))),
       ].sort((left, right) =>
         new Date(right.created).getTime() - new Date(left.created).getTime());
     }
     const [records, mitigations] = await Promise.all([
       this.database.collection("stix_indicators")
-        .find({}, { projection: { _id: 0, indicator: 1 } })
+        .find({}, { projection: { _id: 0, indicator: 1, originOperatorId: 1 } })
         .toArray(),
       this.database.collection("stix_mitigations")
-        .find({}, { projection: { _id: 0, course_of_action: 1, relationship: 1 } })
+        .find({}, { projection: { _id: 0, course_of_action: 1, relationship: 1, originOperatorId: 1 } })
         .toArray(),
     ]);
     return [
-      ...records.map(({ indicator }) => indicator),
-      ...mitigations.flatMap(({ course_of_action, relationship }) =>
-        [course_of_action, relationship].filter(Boolean)),
+      ...records.map(({ indicator, originOperatorId }) => withOrigin(indicator, originOperatorId)),
+      ...mitigations.flatMap(({ course_of_action, relationship, originOperatorId }) =>
+        [course_of_action, relationship].filter(Boolean)
+          .map((object) => withOrigin(object, originOperatorId))),
     ].sort((left, right) =>
       new Date(right.created).getTime() - new Date(left.created).getTime());
+  }
+
+  async createFetchAuditLog(entry) {
+    this.assertWritable();
+    const record = {
+      id: randomUUID(),
+      timestamp: entry.timestamp ?? new Date().toISOString(),
+      channel: entry.channel,
+      endpoint: entry.endpoint,
+      requesterOperatorId: entry.requesterOperatorId,
+      authMethod: entry.authMethod,
+      requesterRole: entry.requesterRole,
+      collectionId: entry.collectionId ?? null,
+      filters: {
+        added_after: entry.filters?.added_after ?? null,
+        matchType: entry.filters?.matchType ?? null,
+        limit: entry.filters?.limit ?? null,
+      },
+      returnedCount: Number(entry.returnedCount) || 0,
+      blockedCount: Number(entry.blockedCount) || 0,
+      returnedIds: Array.isArray(entry.returnedIds) ? entry.returnedIds.slice(0, 50) : [],
+      retentionPolicy: "dpdp-1yr-log-retention",
+    };
+    if (!this.uri) {
+      appendBounded(this.memory.fetchAudits, structuredClone(record), 10000);
+      return structuredClone(record);
+    }
+    const collection = this.database.collection("feed_access_audit");
+    await collection.createIndex({ timestamp: -1 });
+    await collection.insertOne(record);
+    return structuredClone(record);
+  }
+
+  async listFetchAuditLogs({ limit = 50, requesterOperatorId, requesterRole } = {}) {
+    this.assertWritable();
+    if (!this.uri) {
+      return this.memory.fetchAudits
+        .filter((record) => requesterRole === "admin" ||
+          record.requesterOperatorId === requesterOperatorId)
+        .sort((left, right) =>
+          right.timestamp.localeCompare(left.timestamp) || right.id.localeCompare(left.id))
+        .slice(0, limit)
+        .map((record) => structuredClone(record));
+    }
+    const query = requesterRole === "admin" ? {} : { requesterOperatorId };
+    return this.database.collection("feed_access_audit")
+      .find(query, { projection: { _id: 0 } })
+      .sort({ timestamp: -1, id: -1 })
+      .limit(limit)
+      .toArray();
   }
 
   async createOperatorReport({ operator, report, received_at }) {

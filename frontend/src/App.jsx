@@ -63,7 +63,7 @@ function ThemeToggle({ theme, onToggle }) {
   );
 }
 
-async function fetchJson(path, { token, onUnauthorized, ...options } = {}) {
+async function fetchJson(path, { token, onUnauthorized, onHeaders, ...options } = {}) {
   let response;
   try {
     response = await fetch(`${API_BASE}${path}`, {
@@ -79,6 +79,7 @@ async function fetchJson(path, { token, onUnauthorized, ...options } = {}) {
     throw new Error(`Could not reach the backend at ${API_BASE}. Check the API URL and try again.`);
   }
 
+  onHeaders?.(response.headers);
   let body = null;
   try {
     body = await response.json();
@@ -358,6 +359,8 @@ function Dashboard({ token, role, onLogout, theme, onToggleTheme }) {
   const [refreshing, setRefreshing] = useState(false);
   const [generatedAlerts, setGeneratedAlerts] = useState([]);
   const [generatedIndicators, setGeneratedIndicators] = useState([]);
+  const [fetchAudits, setFetchAudits] = useState([]);
+  const [fetchAuditError, setFetchAuditError] = useState("");
   const [activeView, setActiveView] = useState("overview");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [selectedAlertId, setSelectedAlertId] = useState("");
@@ -367,6 +370,16 @@ function Dashboard({ token, role, onLogout, theme, onToggleTheme }) {
     token,
     onUnauthorized: onLogout,
   }), [token, onLogout]);
+
+  const refreshFetchAudits = useCallback(async () => {
+    try {
+      const result = await api("/api/audit/fetches?limit=50");
+      setFetchAudits(result.fetches ?? []);
+      setFetchAuditError("");
+    } catch (error) {
+      setFetchAuditError(error.message || "Unable to load feed access records.");
+    }
+  }, [api]);
 
   function addMitigationToFeed(result) {
     const additions = [result?.course_of_action, result?.relationship].filter(Boolean);
@@ -409,6 +422,10 @@ function Dashboard({ token, role, onLogout, theme, onToggleTheme }) {
   useEffect(() => {
     loadDashboard();
   }, [loadDashboard]);
+
+  useEffect(() => {
+    refreshFetchAudits();
+  }, [refreshFetchAudits]);
 
   function addAnalysisResult(result) {
     setGeneratedAlerts((current) => [
@@ -620,6 +637,7 @@ function Dashboard({ token, role, onLogout, theme, onToggleTheme }) {
               api={api}
               onRefresh={loadDashboard}
               refreshing={refreshing}
+              onRefreshAudits={refreshFetchAudits}
             />
           )}
           {activeView === "network" && (
@@ -629,7 +647,14 @@ function Dashboard({ token, role, onLogout, theme, onToggleTheme }) {
               experiments={snapshot.experiments}
             />
           )}
-          {activeView === "audit" && <AuditTrail alerts={alerts} />}
+          {activeView === "audit" && (
+            <AuditTrail
+              alerts={alerts}
+              fetchAudits={fetchAudits}
+              fetchAuditError={fetchAuditError}
+              onRefreshFetchAudits={refreshFetchAudits}
+            />
+          )}
 
           <footer className="page-footer">
             <span><BrandEmblem size={18} /> FEDERATED TELECOM THREAT INTELLIGENCE</span>
@@ -907,7 +932,13 @@ function FederatedNetwork({ operators, roundCount, experiments }) {
   );
 }
 
-function AuditTrail({ alerts }) {
+function AuditTrail({
+  alerts,
+  fetchAudits,
+  fetchAuditError,
+  onRefreshFetchAudits,
+}) {
+  const [view, setView] = useState("lifecycle");
   const rows = alerts.flatMap((alert) => {
     const entries = [{
       alert,
@@ -947,10 +978,20 @@ function AuditTrail({ alerts }) {
 
   return (
     <section className="panel audit-panel">
-      <PanelHeading kicker="CONTROL EVIDENCE" title="Alert lifecycle audit" />
-      {!rows.length ? (
+      <div className="panel-heading">
+        <div className="panel-title-wrap">
+          <span className="panel-icon panel-icon-blue"><Icon name="clock" /></span>
+          <div><span className="section-kicker">CONTROL EVIDENCE</span><h2>Audit trail</h2></div>
+        </div>
+        <div className="card-actions">
+          <button className={`button button-secondary ${view === "lifecycle" ? "active" : ""}`} type="button" onClick={() => setView("lifecycle")} aria-pressed={view === "lifecycle"}>Alert Lifecycle</button>
+          <button className={`button button-secondary ${view === "fetches" ? "active" : ""}`} type="button" onClick={() => setView("fetches")} aria-pressed={view === "fetches"}>Feed Access Log</button>
+          {view === "fetches" && <button className="subtle-action" type="button" onClick={onRefreshFetchAudits}><Icon name="refresh" size={14} />Refresh</button>}
+        </div>
+      </div>
+      {view === "lifecycle" && !rows.length ? (
         <div className="empty-state"><Icon name="clock" size={20} /><strong>No alert lifecycle records yet</strong><span>Persisted alert and verification activity will appear here.</span></div>
-      ) : (
+      ) : view === "lifecycle" ? (
         <div className="table-scroll">
           <table className="data-table audit-table">
             <thead><tr><th>Time</th><th>Action</th><th>Actor</th><th>Alert</th><th>Status</th><th>Evidence / STIX linkage</th></tr></thead>
@@ -965,6 +1006,34 @@ function AuditTrail({ alerts }) {
                   <td className="audit-evidence">{row.alert.resolution?.evidenceRef ?? "—"}{row.alert.stix_indicator_id && <small>{row.alert.stix_indicator_id}</small>}{row.alert.resolution?.verificationNote && <small>{row.alert.resolution.verificationNote}</small>}</td>
                 </tr>
               ))}
+            </tbody>
+          </table>
+        </div>
+      ) : fetchAuditError ? (
+        <div className="panel-warning" role="alert"><Icon name="alert" size={15} />{fetchAuditError}</div>
+      ) : !fetchAudits.length ? (
+        <div className="empty-state"><Icon name="clock" size={20} /><strong>No feed access records yet</strong><span>Authenticated TAXII pulls, bundle exports, and signature checks will appear here.</span></div>
+      ) : (
+        <div className="table-scroll">
+          <table className="data-table audit-table">
+            <thead><tr><th>Time</th><th>Channel</th><th>Operator</th><th>Auth</th><th>Collection / endpoint</th><th>Returned</th><th>Withheld (TLP)</th><th>Retention</th></tr></thead>
+            <tbody>
+              {fetchAudits.map((record) => {
+                const channel = record.channel === "taxii2" ? "TAXII 2.1" :
+                  record.channel === "stix_bundle_export" ? "Bundle Export" : "Signature Check";
+                return (
+                  <tr key={record.id}>
+                    <td className="mono">{record.timestamp ? new Date(record.timestamp).toLocaleString() : "—"}</td>
+                    <td><span className="indicator-type">{channel}</span></td>
+                    <td className="mono">{record.requesterOperatorId}</td>
+                    <td>{record.authMethod === "operator_key" ? "Operator key" : "JWT"}</td>
+                    <td className="mono">{record.collectionId ?? record.endpoint}</td>
+                    <td>{record.returnedCount}</td>
+                    <td>{record.blockedCount}</td>
+                    <td><span className="panel-footnote">DPDP 1-yr log retention</span></td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -1523,9 +1592,20 @@ function TlpBadge({ level = "TLP:GREEN" }) {
   }}>{level}</span>;
 }
 
-function StixFeed({ objects, alerts, error, api, onRefresh, refreshing }) {
+function StixFeed({
+  objects,
+  alerts,
+  error,
+  api,
+  onRefresh,
+  refreshing,
+  onRefreshAudits,
+}) {
   const [copiedId, setCopiedId] = useState("");
   const [copyError, setCopyError] = useState("");
+  const [feedPull, setFeedPull] = useState(null);
+  const [feedPullError, setFeedPullError] = useState("");
+  const [feedDateAddedLast, setFeedDateAddedLast] = useState("");
   const [filter, setFilter] = useState("all");
   const [search, setSearch] = useState("");
   const [selectedObjectId, setSelectedObjectId] = useState("");
@@ -1543,6 +1623,38 @@ function StixFeed({ objects, alerts, error, api, onRefresh, refreshing }) {
     [alerts],
   );
   const selectedObject = objects.find((object) => object.id === selectedObjectId);
+  const discoveryUrl = `${API_BASE}/taxii2/`;
+  const apiRootUrl = `${API_BASE}/taxii2/fti/`;
+  const collectionUrl = `${API_BASE}/taxii2/fti/collections/mitigations/objects/`;
+  const curlCommand = `curl "${collectionUrl}?match[type]=course-of-action,relationship&limit=20" -H "Accept: application/taxii+json;version=2.1" -H "x-operator-key: $OPERATOR_API_KEY"`;
+
+  async function copyFeedText(value, key) {
+    setCopyError("");
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedId(key);
+      window.setTimeout(() => setCopiedId(""), 1800);
+    } catch {
+      setCopyError("Clipboard access is unavailable in this browser.");
+    }
+  }
+
+  async function testFeedPull() {
+    setFeedPullError("");
+    setFeedPull(null);
+    setFeedDateAddedLast("");
+    try {
+      const envelope = await api("/taxii2/fti/collections/mitigations/objects/?limit=20", {
+        headers: { Accept: "application/taxii+json;version=2.1" },
+        onHeaders: (headers) => setFeedDateAddedLast(headers.get("X-TAXII-Date-Added-Last") ?? ""),
+      });
+      setFeedPull(envelope);
+    } catch (requestError) {
+      setFeedPullError(requestError.message || "The TAXII feed pull failed.");
+    } finally {
+      await onRefreshAudits?.();
+    }
+  }
 
   async function copyObject(object) {
     setCopyError("");
@@ -1622,6 +1734,53 @@ function StixFeed({ objects, alerts, error, api, onRefresh, refreshing }) {
       </div>
       <p className="panel-description">Structured indicators and verified mitigation playbooks ready for downstream threat-intelligence exchange.</p>
       <p className="panel-footnote">TLP:RED and TLP:AMBER+STRICT objects are excluded automatically from peer exports.</p>
+      <section className="panel feed-access-card" aria-label="TAXII 2.1 operator pull access">
+        <PanelHeading kicker="MACHINE-TO-MACHINE" title="Operator Feed / TAXII 2.1 Pull Access" />
+        <div className="feed-access-links">
+          <div className="feed-access-row">
+            <strong>Discovery</strong><code>{discoveryUrl}</code>
+            <button className="copy-button" type="button" onClick={() => copyFeedText(discoveryUrl, "taxii-discovery")}>{copiedId === "taxii-discovery" ? "Copied" : "Copy URL"}</button>
+          </div>
+          <div className="feed-access-row">
+            <strong>API Root</strong><code>{apiRootUrl}</code>
+            <button className="copy-button" type="button" onClick={() => copyFeedText(apiRootUrl, "taxii-root")}>{copiedId === "taxii-root" ? "Copied" : "Copy URL"}</button>
+          </div>
+        </div>
+        <div className="feed-collection-chips" aria-label="Read-only TAXII collections">
+          {["mitigations", "indicators", "all"].map((collection) => {
+            const url = `${API_BASE}/taxii2/fti/collections/${collection}/objects/`;
+            return (
+              <button className="copy-button" type="button" key={collection} onClick={() => copyFeedText(url, `taxii-${collection}`)}>
+                {collection} · {copiedId === `taxii-${collection}` ? "Copied" : "Copy"}
+                <small>application/taxii+json;version=2.1</small>
+              </button>
+            );
+          })}
+        </div>
+        <p className="panel-footnote">TLP:CLEAR and TLP:GREEN are shared with peer operators. TLP:AMBER, TLP:AMBER+STRICT, and TLP:RED are withheld cross-operator. <code>privateVault</code> is always stripped.</p>
+        <div className="feed-curl-command">
+          <span className="section-kicker">READY-TO-COPY PULL</span>
+          <pre className="json-preview">{curlCommand}</pre>
+          <button className="copy-button" type="button" onClick={() => copyFeedText(curlCommand, "taxii-curl")}>
+            {copiedId === "taxii-curl" ? "Command copied" : "Copy curl command"}
+          </button>
+        </div>
+        <div className="feed-pull-test">
+          <button className="button button-secondary" type="button" onClick={testFeedPull}>Test Feed Pull</button>
+          {feedPull && (
+            <div role="status">
+              <span>{feedPull.objects?.length ?? 0} object(s) returned</span>
+              <span>More: {feedPull.more ? "Yes" : "No"}</span>
+              {feedDateAddedLast && <span>X-TAXII-Date-Added-Last: <code>{feedDateAddedLast}</code></span>}
+              <details className="playbook-details">
+                <summary>Envelope preview</summary>
+                <pre className="json-preview">{JSON.stringify(feedPull, null, 2)}</pre>
+              </details>
+            </div>
+          )}
+          {feedPullError && <div className="inline-error" role="alert">{feedPullError}</div>}
+        </div>
+      </section>
       {error && <div className="panel-warning"><Icon name="alert" size={15} />Indicator feed: {error}</div>}
       {copyError && <div className="inline-error" role="alert">{copyError}</div>}
       <div className="stix-feed-meta">
