@@ -156,6 +156,7 @@ test("supports configured demo login and persists analysis, triage, and STIX in 
   assert.ok(Number.isInteger(analyzed.body.alert.risk_score));
   assert.equal(analyzed.body.alert.stix_indicator_id, analyzed.body.stix_indicator.id);
   assert.equal(analyzed.body.signature.algorithm, "HMAC-SHA-256");
+  assert.equal(analyzed.body.privacyCheck.passed, true);
   assert.ok(Date.parse(analyzed.body.stix_indicator.valid_until) > Date.now());
 
   const proof = {
@@ -179,7 +180,7 @@ test("supports configured demo login and persists analysis, triage, and STIX in 
   });
   assert.equal(resolution.response.status, 200);
   assert.equal(resolution.body.alert.status, "pending_verification");
-  assert.equal(resolution.body.alert.resolution.submittedBy, "test-analyst");
+  assert.equal(resolution.body.alert.resolution.submittedBy, "Verified Peer Operator");
   assert.equal(
     resolution.body.alert.resolution.firewallRule,
     "iptables -A INPUT -s 203.0.113.10 -j DROP",
@@ -202,7 +203,25 @@ test("supports configured demo login and persists analysis, triage, and STIX in 
   assert.equal(approved.body.alert.status, "resolved");
   assert.equal(approved.body.alert.resolution.verifiedBy, "test-admin");
   assert.equal(approved.body.course_of_action.type, "course-of-action");
-  assert.match(approved.body.course_of_action.description, /FW-RULE-402/);
+  assert.doesNotMatch(approved.body.course_of_action.description, /FW-RULE-402/);
+  assert.equal(approved.body.course_of_action.x_fti_playbook.spec_version, "cacao-2.0");
+  assert.deepEqual(approved.body.course_of_action.x_fti_openc2.target.ipv4_net, ["203.0.113.10/32"]);
+  assert.ok(approved.body.course_of_action.labels.includes("TLP:GREEN"));
+  const playbookVerification = await request(featureApp, "/api/stix/verify-playbook", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ courseOfAction: approved.body.course_of_action }),
+  });
+  assert.equal(playbookVerification.body.valid, true);
+  assert.equal(playbookVerification.body.algorithm, "HMAC-SHA256");
+  const tamperedCourse = structuredClone(approved.body.course_of_action);
+  tamperedCourse.x_fti_playbook.name = "Altered playbook";
+  const tamperedVerification = await request(featureApp, "/api/stix/verify-playbook", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ courseOfAction: tamperedCourse }),
+  });
+  assert.equal(tamperedVerification.body.valid, false);
   assert.equal(approved.body.relationship.type, "relationship");
   assert.equal(approved.body.relationship.relationship_type, "mitigates");
   assert.equal(approved.body.relationship.source_ref, approved.body.course_of_action.id);
@@ -218,6 +237,14 @@ test("supports configured demo login and persists analysis, triage, and STIX in 
   assert.equal(listedAlerts.body.alerts.length, 2);
   assert.equal(listedAlerts.body.alerts[0].alert_id, analyzed.body.alert.alert_id);
   assert.equal(listedAlerts.body.alerts[1].alert_id, "older-alert");
+  assert.equal(listedAlerts.body.alerts[0].privateVault.submittedBy, "test-analyst");
+
+  const analystAlerts = await request(featureApp, "/api/alerts", { token: analystToken });
+  const analystCreatedAlert = analystAlerts.body.alerts.find(
+    (alert) => alert.alert_id === analyzed.body.alert.alert_id,
+  );
+  assert.equal("privateVault" in analystCreatedAlert, false);
+  assert.match(analystCreatedAlert.sharedProof.evidenceHash, /^[a-f0-9]{64}$/);
 
   const triaged = await request(featureApp, "/api/alerts/older-alert/triage", {
     method: "POST",
@@ -250,6 +277,130 @@ test("supports configured demo login and persists analysis, triage, and STIX in 
     ["course-of-action", "indicator", "relationship"],
   );
   assert.ok(bundle.body.objects.every((object) => object.spec_version === "2.1"));
+  assert.equal(bundle.body.x_fti_export_meta.excludedRestrictedCount, 0);
+});
+
+test("scrubs shared analysis and triage data while keeping private proof in the admin vault", async () => {
+  const store = new MongoStore({ uri: "", databaseName: "privacy-test" });
+  await store.connect();
+  const privacyApp = createApp({ artifacts, mongoStore: store });
+  const rawTarget = "Contact alice@example.com at +91 9876543210; device 123456789012345 via gw.core.internal (10.20.30.40), test 198.51.100.23";
+  const analyzed = await request(privacyApp, "/api/threats/analyze", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      source_ip: "198.51.100.23",
+      target: rawTarget,
+      threat_type: "ddos",
+      payload: {
+        context: "Bearer abcdefghijklmnop from 192.168.1.22 and 203.0.113.8",
+      },
+    }),
+    token: analystToken,
+  });
+  assert.equal(analyzed.response.status, 201);
+  assert.match(analyzed.body.alert.target, /\[REDACTED_EMAIL\]/);
+  assert.match(analyzed.body.alert.target, /\[REDACTED_PHONE\]/);
+  assert.match(analyzed.body.alert.target, /\[REDACTED_DEVICE_ID\]/);
+  assert.match(analyzed.body.alert.target, /\[INTERNAL_HOST\]/);
+  assert.match(analyzed.body.alert.target, /\[INTERNAL_IP\]/);
+  assert.match(analyzed.body.alert.target, /198\.51\.100\.23/);
+  assert.match(analyzed.body.alert.payload.context, /\[REDACTED_CREDENTIAL\]/);
+  assert.match(analyzed.body.alert.payload.context, /203\.0\.113\.8/);
+  assert.ok(analyzed.body.privacyCheck.redactionCount >= 6);
+
+  const rawRemediationSteps = "Notify bob@example.com; contain via 10.1.2.3 and 198.51.100.23 using +91 9876543210.";
+  const rawEvidenceRef = "ticket-987654321012345 for 192.168.8.4";
+  const triaged = await request(privacyApp, `/api/alerts/${analyzed.body.alert.alert_id}/triage`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      status: "pending_verification",
+      resolution: {
+        actionType: "IP Blocklisted",
+        remediationSteps: rawRemediationSteps,
+        evidenceRef: rawEvidenceRef,
+        tlpLevel: "TLP:GREEN",
+        shareAnonymized: true,
+      },
+    }),
+    token: analystToken,
+  });
+  assert.equal(triaged.response.status, 200);
+  assert.equal(triaged.body.privacyCheck.passed, true);
+  assert.match(triaged.body.alert.resolution.remediationSteps, /\[REDACTED_EMAIL\]/);
+  assert.match(triaged.body.alert.resolution.remediationSteps, /\[INTERNAL_IP\]/);
+  assert.match(triaged.body.alert.resolution.remediationSteps, /\[REDACTED_PHONE\]/);
+  assert.doesNotMatch(JSON.stringify(triaged.body.alert), /ticket-987654321012345|bob@example\.com/);
+  assert.match(triaged.body.alert.sharedProof.evidenceHash, /^[a-f0-9]{64}$/);
+  assert.equal(triaged.body.alert.sharedProof.originLabel, "Verified Peer Operator");
+  assert.equal(triaged.body.alert.privateVault, undefined);
+
+  const analystAlerts = await request(privacyApp, "/api/alerts", { token: analystToken });
+  const analystAlert = analystAlerts.body.alerts[0];
+  assert.equal(analystAlert.privateVault, undefined);
+  assert.match(analystAlert.sharedProof.evidenceHash, /^[a-f0-9]{64}$/);
+  const adminAlerts = await request(privacyApp, "/api/alerts");
+  const adminAlert = adminAlerts.body.alerts[0];
+  assert.equal(adminAlert.privateVault.rawTarget, rawTarget);
+  assert.equal(adminAlert.privateVault.rawRemediationSteps, rawRemediationSteps);
+  assert.equal(adminAlert.privateVault.rawEvidenceRef, rawEvidenceRef);
+});
+
+test("enforces TLP restrictions on shared STIX bundle exports", async () => {
+  const store = new MongoStore({ uri: "", databaseName: "tlp-test" });
+  await store.connect();
+  const tlpApp = createApp({ artifacts, mongoStore: store });
+  for (const tlpLevel of ["TLP:RED", "TLP:AMBER+STRICT", "TLP:GREEN", "TLP:CLEAR"]) {
+    const analyzed = await request(tlpApp, "/api/threats/analyze", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        source_ip: "198.51.100.23",
+        target: `gateway-${tlpLevel.toLowerCase()}`,
+        threat_type: "ddos",
+        payload: { sample: "shared proof" },
+      }),
+    });
+    const resolved = await request(tlpApp, `/api/alerts/${analyzed.body.alert.alert_id}/triage`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        status: "resolved",
+        resolution: {
+          actionType: "IP Blocklisted",
+          remediationSteps: "Block source at the edge.",
+          evidenceRef: `proof-${tlpLevel}`,
+          tlpLevel,
+          shareAnonymized: true,
+        },
+      }),
+    });
+    assert.equal(resolved.response.status, 200);
+  }
+
+  const shared = await request(tlpApp, "/api/stix/bundle");
+  const sharedMitigations = shared.body.objects.filter((object) => object.type === "course-of-action");
+  assert.deepEqual(
+    sharedMitigations.map((object) => object.labels[0]).sort(),
+    ["TLP:CLEAR", "TLP:GREEN"],
+  );
+  assert.equal(shared.body.x_fti_export_meta.excludedRestrictedCount, 4);
+
+  const restrictedAdmin = await request(tlpApp, "/api/stix/bundle?includeRestricted=true");
+  assert.equal(
+    restrictedAdmin.body.objects.filter((object) => object.type === "course-of-action").length,
+    4,
+  );
+  const restrictedAnalyst = await request(tlpApp, "/api/stix/bundle?includeRestricted=true", {
+    token: analystToken,
+  });
+  assert.equal(restrictedAnalyst.body.x_fti_export_meta.excludedRestrictedCount, 4);
+  assert.equal(
+    restrictedAnalyst.body.objects.some((object) =>
+      object.type === "course-of-action" && ["TLP:RED", "TLP:AMBER+STRICT"].includes(object.labels[0])),
+    false,
+  );
 });
 
 test("accepts operator reports only with a configured operator key", async () => {

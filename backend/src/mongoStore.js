@@ -491,7 +491,14 @@ export class MongoStore {
     return this.database.collection("alerts").findOne({ alert_id: alertId });
   }
 
-  async triageAlert(alertId, { status, note, resolution, expectedStatus }) {
+  async triageAlert(alertId, {
+    status,
+    note,
+    resolution,
+    privateVault,
+    sharedProof,
+    expectedStatus,
+  }) {
     this.assertWritable();
     if (!this.uri) {
       const alert = this.memory.alerts.find((record) => record.alert_id === alertId);
@@ -502,6 +509,8 @@ export class MongoStore {
       if (note === undefined) delete alert.note;
       else alert.note = note;
       if (resolution !== undefined) alert.resolution = structuredClone(resolution);
+      if (privateVault !== undefined) alert.privateVault = structuredClone(privateVault);
+      if (sharedProof !== undefined) alert.sharedProof = structuredClone(sharedProof);
       return structuredClone(alert);
     }
     const collection = this.database.collection("alerts");
@@ -509,6 +518,8 @@ export class MongoStore {
     const filter = { alert_id: alertId };
     if (expectedStatus) filter.status = expectedStatus;
     if (resolution !== undefined) update.$set.resolution = resolution;
+    if (privateVault !== undefined) update.$set.privateVault = privateVault;
+    if (sharedProof !== undefined) update.$set.sharedProof = sharedProof;
     if (note === undefined) update.$unset = { note: "" };
     else update.$set.note = note;
     const result = await collection.updateOne(filter, update);

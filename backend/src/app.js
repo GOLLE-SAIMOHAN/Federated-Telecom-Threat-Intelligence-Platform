@@ -41,6 +41,106 @@ function secureEquals(left, right) {
   return leftBuffer.length === rightBuffer.length && timingSafeEqual(leftBuffer, rightBuffer);
 }
 
+const TLP_LEVELS = new Set([
+  "TLP:CLEAR",
+  "TLP:GREEN",
+  "TLP:AMBER",
+  "TLP:AMBER+STRICT",
+  "TLP:RED",
+]);
+
+const PRIVACY_RULES = [
+  ["CREDENTIAL", /\bBearer\s+[A-Za-z0-9._~+/=-]+|\bsk-[A-Za-z0-9_-]{8,}\b|\beyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+){0,2}\b/gi],
+  ["CREDENTIAL", /\b\d{4}\s?\d{4}\s?\d{4}\b|\b[A-Z]{5}\d{4}[A-Z]\b/gi],
+  ["EMAIL", /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi],
+  ["DEVICE_ID", /\b(?:IMSI|IMEI|subscriber(?:\s*id)?|device(?:\s*id)?)\s*[:=#-]?\s*\d{14,16}\b/gi],
+  ["DEVICE_ID", /\b\d{15}\b/g],
+  ["INTERNAL_IP", /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b/g],
+  ["INTERNAL_HOST", /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:internal|local|corp|lan)\b/gi],
+  ["PHONE", /(?<![A-Za-z0-9])\+?\d(?:[\s()-]*\d){9,14}(?![A-Za-z0-9])/g],
+];
+
+function createPrivacyAccumulator() {
+  return { counts: new Map() };
+}
+
+function redactText(value, privacy) {
+  let redacted = value;
+  for (const [category, pattern] of PRIVACY_RULES) {
+    const matcher = new RegExp(pattern.source, pattern.flags);
+    redacted = redacted.replace(matcher, (match) => {
+      if (category === "INTERNAL_IP" &&
+        match.split(".").some((octet) => Number(octet) > 255)) return match;
+      privacy.counts.set(category, (privacy.counts.get(category) ?? 0) + 1);
+      return category === "INTERNAL_IP" || category === "INTERNAL_HOST"
+        ? `[${category}]`
+        : `[REDACTED_${category}]`;
+    });
+  }
+  return redacted;
+}
+
+function redactValue(value, privacy) {
+  if (typeof value === "string") return redactText(value, privacy);
+  if (Array.isArray(value)) return value.map((item) => redactValue(item, privacy));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [
+      key,
+      redactValue(item, privacy),
+    ]));
+  }
+  return value;
+}
+
+function privacySummary(privacy) {
+  const findings = [...privacy.counts.entries()]
+    .map(([type, count]) => ({ type, count }));
+  return {
+    passed: true,
+    redactionCount: findings.reduce((total, finding) => total + finding.count, 0),
+    findings,
+  };
+}
+
+function alertForRole(alert, role) {
+  const result = structuredClone(alert);
+  if (role !== "admin") delete result.privateVault;
+  return result;
+}
+
+function stripPrivateStixFields(value) {
+  if (Array.isArray(value)) return value.map(stripPrivateStixFields);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value)
+    .filter(([key]) => !/^privateVault$/i.test(key) && !/^raw(?:Evidence|Target|Remediation)/i.test(key))
+    .map(([key, item]) => [key, stripPrivateStixFields(item)]));
+}
+
+function evidenceDigest({ alertId, actionType, rawEvidenceRef, submittedBy, submittedAt }) {
+  return createHash("sha256").update(stableStringify({
+    alertId,
+    actionType,
+    rawEvidenceRef,
+    submittedBy,
+    submittedAt: new Date(submittedAt).toISOString(),
+  })).digest("hex");
+}
+
+function playbookSigningSecret() {
+  return process.env.PLAYBOOK_SIGNING_SECRET || process.env.JWT_SECRET || "fti-dev-signing-key";
+}
+
+function mitigationSignatureInput(courseOfAction) {
+  return {
+    name: courseOfAction.name,
+    description: courseOfAction.description,
+    x_fti_playbook: courseOfAction.x_fti_playbook,
+    x_fti_openc2: courseOfAction.x_fti_openc2 ?? null,
+    evidenceHash: courseOfAction.x_fti_verification?.evidenceHash,
+    tlpLevel: courseOfAction.x_fti_verification?.tlpLevel,
+  };
+}
+
 function getSocUsers() {
   const configuredUsers = process.env.SOC_USERS;
   if (configuredUsers) {
@@ -87,10 +187,70 @@ function makeStixIndicator({ sourceIp, threatType, target, createdAt }) {
   };
 }
 
+function isPublicAttackerIPv4(sourceIp) {
+  if (isIP(sourceIp) !== 4) return false;
+  const [first, second] = sourceIp.split(".").map(Number);
+  return !(first === 10 || (first === 172 && second >= 16 && second <= 31) ||
+    (first === 192 && second === 168) || first === 127 || first === 0 ||
+    (first === 169 && second === 254) || first >= 224);
+}
+
 function makeStixMitigation(alert) {
   const createdAt = new Date();
   const timestamp = createdAt.toISOString();
   const resolution = alert.resolution;
+  const sharedProof = alert.sharedProof;
+  const tlpLevel = sharedProof?.tlpLevel ?? "TLP:GREEN";
+  const originLabel = sharedProof?.originLabel ?? "Verified Peer Operator";
+  const x_fti_playbook = {
+    type: "playbook",
+    spec_version: "cacao-2.0",
+    id: `playbook--${randomUUID()}`,
+    name: "Telecom Threat Mitigation Workflow",
+    description: "A manual, parameterized workflow for containing and verifying a telecom threat.",
+    manual_playbook: true,
+    created: timestamp,
+    modified: timestamp,
+    playbook_types: ["mitigation"],
+    workflow_start: "start",
+    workflow: {
+      start: { type: "start", on_completion: "contain" },
+      contain: {
+        type: "action",
+        name: "Contain",
+        description: "Apply a manual containment policy for ${SOURCE_IP} at ${EDGE_GATEWAY}.",
+        on_completion: "mitigate",
+      },
+      mitigate: {
+        type: "action",
+        name: "Mitigate",
+        description: "Apply the approved mitigation for ${SOURCE_IP} at ${EDGE_GATEWAY}.",
+        on_completion: "verify",
+      },
+      verify: {
+        type: "action",
+        name: "Verify",
+        description: "Manually confirm the mitigation outcome using locally held evidence.",
+        on_completion: "rollback",
+      },
+      rollback: {
+        type: "action",
+        name: "Rollback",
+        description: "Manually roll back the mitigation if verification fails.",
+        on_completion: "end",
+      },
+      end: { type: "end" },
+    },
+  };
+  const sourceIp = alert.source_ip;
+  const canDenySource = isPublicAttackerIPv4(sourceIp);
+  const x_fti_openc2 = canDenySource ? {
+    action: "deny",
+    target: { ipv4_net: [`${sourceIp}/32`] },
+    actuator: { slpf: {} },
+    args: { response_requested: "ack" },
+    command_id: randomUUID(),
+  } : null;
   const courseOfAction = {
     type: "course-of-action",
     spec_version: "2.1",
@@ -101,17 +261,34 @@ function makeStixMitigation(alert) {
     description: [
       `Action type: ${resolution.actionType}`,
       `Remediation steps: ${resolution.remediationSteps}`,
-      `Evidence reference: ${resolution.evidenceRef}`,
-      `Firewall rule: ${resolution.firewallRule ?? "Not provided"}`,
+      ...(canDenySource
+        ? [`Firewall rule: ${resolution.firewallRule ?? "Not provided"}`]
+        : []),
     ].join("\n"),
-    x_fti_verification: {
-      alert_id: alert.alert_id,
-      submitted_by: resolution.submittedBy,
-      submitted_at: new Date(resolution.submittedAt).toISOString(),
-      verified_by: resolution.verifiedBy,
-      verified_at: new Date(resolution.verifiedAt).toISOString(),
-      verification_note: resolution.verificationNote ?? null,
-    },
+    labels: [tlpLevel, "verified-mitigation"],
+    x_fti_playbook,
+    ...(x_fti_openc2 ? { x_fti_openc2 } : {}),
+  };
+  const signedAt = timestamp;
+  const signature = createHmac("sha256", playbookSigningSecret())
+    .update(stableStringify({
+      name: courseOfAction.name,
+      description: courseOfAction.description,
+      x_fti_playbook,
+      x_fti_openc2,
+      evidenceHash: sharedProof?.evidenceHash,
+      tlpLevel,
+    }))
+    .digest("hex");
+  courseOfAction.x_fti_verification = {
+    evidenceHash: sharedProof?.evidenceHash ?? "",
+    hashAlgorithm: "sha256",
+    tlpLevel,
+    originLabel,
+    privacyGatePassed: true,
+    signatureAlgorithm: "HMAC-SHA256",
+    signature,
+    signedAt,
   };
   const relationship = alert.stix_indicator_id
     ? {
@@ -375,22 +552,32 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
 
     const createdAt = new Date();
     const riskScore = analyzeRisk({ source_ip: sourceIp, target, threat_type: threatType, payload });
+    const privacy = createPrivacyAccumulator();
+    const safeTarget = redactText(target.trim(), privacy);
+    const safePayload = redactValue(payload, privacy);
     const alert = {
       alert_id: randomUUID(),
       source_ip: sourceIp,
-      target: target.trim(),
+      target: safeTarget,
       threat_type: threatType.trim(),
-      payload,
+      payload: safePayload,
       risk_score: riskScore,
       severity: riskScore >= 90 ? "critical" : riskScore >= 70 ? "high" : riskScore >= 40 ? "medium" : "low",
       status: "new",
       created_at: createdAt,
       updated_at: createdAt,
+      privateVault: {
+        rawEvidenceRef: null,
+        rawTarget: target.trim(),
+        rawRemediationSteps: null,
+        submittedByOperator: null,
+        submittedBy: null,
+      },
     };
     const indicator = makeStixIndicator({
       sourceIp,
       threatType: threatType.trim(),
-      target: target.trim(),
+      target: safeTarget,
       createdAt,
     });
     alert.stix_indicator_id = indicator.id;
@@ -404,9 +591,10 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
       const savedAlert = await mongoStore.createAlert(alert);
       await mongoStore.createStixIndicator(indicator, signature);
       response.status(201).json({
-        alert: savedAlert ?? alert,
+        alert: alertForRole(savedAlert ?? alert, request.auth.role),
         stix_indicator: indicator,
         signature,
+        privacyCheck: privacySummary(privacy),
       });
     } catch (error) {
       logDetection("error", "threat_analysis_persistence_failed", {
@@ -416,14 +604,14 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
     }
   });
 
-  app.get("/api/alerts", async (_request, response) => {
+  app.get("/api/alerts", async (request, response) => {
     if (!mongoStore.listAlerts) {
       response.status(503).json({ error: "Alerts are temporarily unavailable." });
       return;
     }
     try {
       const alerts = await mongoStore.listAlerts();
-      response.json({ alerts });
+      response.json({ alerts: alerts.map((alert) => alertForRole(alert, request.auth.role)) });
     } catch (error) {
       logDetection("error", "alert_list_failed", {
         error: error instanceof Error ? error.message : String(error),
@@ -445,6 +633,8 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
       response.status(400).json({ error: "note must be a string of at most 1000 characters." });
       return;
     }
+    const privacy = createPrivacyAccumulator();
+    const safeNote = typeof note === "string" ? redactText(note, privacy) : note;
     const submittedResolution = request.body?.resolution ?? request.body;
     if (submitsResolution && (
       !submittedResolution ||
@@ -468,6 +658,8 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
     try {
       let currentAlert;
       let resolution;
+      let privateVault;
+      let sharedProof;
       let effectiveStatus = status;
       if (submitsResolution) {
         currentAlert = await mongoStore.getAlert(request.params.id);
@@ -478,18 +670,57 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
         if (request.auth.role === "analyst") effectiveStatus = "pending_verification";
         const submittedAt = new Date();
         const verifiedDirectly = effectiveStatus === "resolved";
+        const rawActionType = submittedResolution.actionType.trim();
+        const rawRemediationSteps = submittedResolution.remediationSteps.trim();
+        const rawEvidenceRef = submittedResolution.evidenceRef.trim();
+        const actionType = redactText(rawActionType, privacy);
+        const remediationSteps = redactText(rawRemediationSteps, privacy);
+        const requestedTlp = submittedResolution.tlpLevel ?? "TLP:GREEN";
+        if (!TLP_LEVELS.has(requestedTlp)) {
+          response.status(400).json({ error: "tlpLevel must be a valid TLP 2.0 level." });
+          return;
+        }
+        if (submittedResolution.shareAnonymized !== undefined &&
+          typeof submittedResolution.shareAnonymized !== "boolean") {
+          response.status(400).json({ error: "shareAnonymized must be a boolean." });
+          return;
+        }
+        const shareAnonymized = submittedResolution.shareAnonymized !== false;
+        const evidenceHash = evidenceDigest({
+          alertId: currentAlert.alert_id,
+          actionType: rawActionType,
+          rawEvidenceRef,
+          submittedBy: request.auth.sub,
+          submittedAt,
+        });
+        const safeEvidenceRef = redactText(rawEvidenceRef, privacy);
+        privateVault = {
+          rawEvidenceRef,
+          rawTarget: currentAlert.privateVault?.rawTarget ?? currentAlert.target,
+          rawRemediationSteps,
+          submittedByOperator: request.auth.operator ?? null,
+          submittedBy: request.auth.sub,
+        };
+        sharedProof = {
+          evidenceHash,
+          hashAlgorithm: "sha256",
+          tlpLevel: requestedTlp,
+          shareAnonymized,
+          originLabel: shareAnonymized ? "Verified Peer Operator" : request.auth.sub,
+          privacyRedactions: privacySummary(privacy),
+        };
         resolution = {
-          actionType: submittedResolution.actionType.trim(),
-          remediationSteps: submittedResolution.remediationSteps.trim(),
-          evidenceRef: submittedResolution.evidenceRef.trim(),
-          firewallRule: isIP(currentAlert.source_ip)
+          actionType,
+          remediationSteps,
+          evidenceRef: safeEvidenceRef === rawEvidenceRef ? "[PRIVATE_EVIDENCE_REFERENCE]" : safeEvidenceRef,
+          firewallRule: isPublicAttackerIPv4(currentAlert.source_ip)
             ? `iptables -A INPUT -s ${currentAlert.source_ip} -j DROP`
             : null,
-          submittedBy: request.auth.sub,
+          submittedBy: sharedProof.originLabel,
           submittedAt,
           verifiedBy: verifiedDirectly ? request.auth.sub : null,
           verifiedAt: verifiedDirectly ? submittedAt : null,
-          verificationNote: verifiedDirectly ? note ?? null : null,
+          verificationNote: verifiedDirectly ? safeNote ?? null : null,
         };
         if (verifiedDirectly && !mongoStore.createStixMitigation) {
           response.status(503).json({ error: "STIX mitigation publishing is temporarily unavailable." });
@@ -498,8 +729,10 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
       }
       const alert = await mongoStore.triageAlert(request.params.id, {
         status: effectiveStatus,
-        note,
+        note: safeNote,
         resolution,
+        privateVault,
+        sharedProof,
       });
       if (!alert) {
         response.status(404).json({ error: "Alert not found." });
@@ -515,7 +748,11 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
         });
         mitigation = { course_of_action: courseOfAction, relationship };
       }
-      response.json({ alert, ...mitigation });
+      response.json({
+        alert: alertForRole(alert, request.auth.role),
+        ...mitigation,
+        privacyCheck: privacySummary(privacy),
+      });
     } catch (error) {
       logDetection("error", "alert_triage_failed", {
         error: error instanceof Error ? error.message : String(error),
@@ -538,6 +775,8 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
       response.status(400).json({ error: "note must be a string of at most 1000 characters." });
       return;
     }
+    const privacy = createPrivacyAccumulator();
+    const safeNote = typeof note === "string" ? redactText(note, privacy) : note;
     if (!mongoStore.verifyAlert || (decision === "approve" && !mongoStore.createStixMitigation)) {
       response.status(503).json({ error: "Alert verification is temporarily unavailable." });
       return;
@@ -545,7 +784,7 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
     try {
       const alert = await mongoStore.verifyAlert(request.params.id, {
         decision,
-        note,
+        note: safeNote,
         verifiedBy: request.auth.sub,
       });
       if (!alert) {
@@ -559,10 +798,18 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
           courseOfAction,
           relationship,
         });
-        response.json({ alert, course_of_action: courseOfAction, relationship });
+        response.json({
+          alert: alertForRole(alert, request.auth.role),
+          course_of_action: courseOfAction,
+          relationship,
+          privacyCheck: privacySummary(privacy),
+        });
         return;
       }
-      response.json({ alert });
+      response.json({
+        alert: alertForRole(alert, request.auth.role),
+        privacyCheck: privacySummary(privacy),
+      });
     } catch (error) {
       if (error?.code === "ALERT_NOT_PENDING") {
         response.status(409).json({ error: "Alert is not pending verification." });
@@ -575,17 +822,36 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
     }
   });
 
-  app.get("/api/stix/indicators", async (_request, response) => {
+  app.get(["/api/stix/indicators", "/api/stix/bundle"], async (request, response) => {
     if (!mongoStore.listStixIndicators) {
       response.status(503).json({ error: "STIX indicators are temporarily unavailable." });
       return;
     }
     try {
       const indicators = await mongoStore.listStixIndicators();
+      const includeRestricted = request.query.includeRestricted === "true" &&
+        request.auth.role === "admin";
+      const restrictedIds = new Set(indicators
+        .filter((object) => object.type === "course-of-action" &&
+          object.labels?.some((label) => ["TLP:RED", "TLP:AMBER+STRICT"].includes(label)))
+        .map((object) => object.id));
+      const excludedRestrictedCount = includeRestricted ? 0 : indicators.filter((object) =>
+        object.type === "course-of-action" && restrictedIds.has(object.id) ||
+        object.type === "relationship" && restrictedIds.has(object.source_ref)).length;
+      const sharedObjects = indicators
+        .filter((object) => includeRestricted ||
+          !(object.type === "course-of-action" && restrictedIds.has(object.id)) &&
+          !(object.type === "relationship" && restrictedIds.has(object.source_ref)))
+        .map(stripPrivateStixFields);
       response.json({
         type: "bundle",
         id: `bundle--${randomUUID()}`,
-        objects: indicators,
+        objects: sharedObjects,
+        x_fti_export_meta: {
+          excludedRestrictedCount,
+          exportedAt: new Date().toISOString(),
+          standard: "STIX 2.1 / CACAO 2.0 / OpenC2 1.0 / TLP 2.0",
+        },
       });
     } catch (error) {
       logDetection("error", "stix_indicator_list_failed", {
@@ -593,6 +859,41 @@ export function createApp({ artifacts, mongoStore, inference = runInference }) {
       });
       response.status(503).json({ error: "STIX indicators are temporarily unavailable." });
     }
+  });
+
+  app.post("/api/stix/verify-playbook", async (request, response) => {
+    const supplied = request.body?.courseOfAction;
+    let courseOfAction = supplied && typeof supplied === "object" && !Array.isArray(supplied)
+      ? supplied
+      : null;
+    if (!courseOfAction && typeof request.body?.id === "string" && mongoStore.listStixIndicators) {
+      try {
+        courseOfAction = (await mongoStore.listStixIndicators())
+          .find((object) => object.type === "course-of-action" && object.id === request.body.id) ?? null;
+      } catch (error) {
+        logDetection("error", "stix_playbook_lookup_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        response.status(503).json({ error: "Playbook verification is temporarily unavailable." });
+        return;
+      }
+    }
+    const verification = courseOfAction?.x_fti_verification;
+    let valid = false;
+    if (
+      courseOfAction &&
+      verification?.signatureAlgorithm === "HMAC-SHA256" &&
+      verification?.hashAlgorithm === "sha256" &&
+      typeof verification.signature === "string" &&
+      typeof verification.evidenceHash === "string" &&
+      typeof verification.tlpLevel === "string"
+    ) {
+      const expected = createHmac("sha256", playbookSigningSecret())
+        .update(stableStringify(mitigationSignatureInput(courseOfAction)))
+        .digest("hex");
+      valid = secureEquals(verification.signature, expected);
+    }
+    response.json({ valid, algorithm: "HMAC-SHA256", checkedAt: new Date().toISOString() });
   });
 
   app.get("/api/threats", async (request, response) => {

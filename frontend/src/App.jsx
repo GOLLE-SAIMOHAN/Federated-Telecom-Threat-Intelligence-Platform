@@ -94,6 +94,61 @@ async function fetchJson(path, { token, onUnauthorized, ...options } = {}) {
   return body;
 }
 
+const privacyRules = [
+  ["CREDENTIAL", /\bBearer\s+[A-Za-z0-9._~+/=-]+|\bsk-[A-Za-z0-9_-]{8,}\b|\beyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+){0,2}\b/gi],
+  ["CREDENTIAL", /\b\d{4}\s?\d{4}\s?\d{4}\b|\b[A-Z]{5}\d{4}[A-Z]\b/gi],
+  ["EMAIL", /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi],
+  ["DEVICE_ID", /\b(?:IMSI|IMEI|subscriber(?:\s*id)?|device(?:\s*id)?)\s*[:=#-]?\s*\d{14,16}\b/gi],
+  ["DEVICE_ID", /\b\d{15}\b/g],
+  ["INTERNAL_IP", /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b/g],
+  ["INTERNAL_HOST", /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:internal|local|corp|lan)\b/gi],
+  ["PHONE", /(?<![A-Za-z0-9])\+?\d(?:[\s()-]*\d){9,14}(?![A-Za-z0-9])/g],
+];
+
+function previewPrivacy(value = "") {
+  let preview = String(value);
+  const findings = new Map();
+  privacyRules.forEach(([category, pattern]) => {
+    preview = preview.replace(new RegExp(pattern.source, pattern.flags), (match) => {
+      if (category === "INTERNAL_IP" &&
+        match.split(".").some((octet) => Number(octet) > 255)) return match;
+      findings.set(category, (findings.get(category) ?? 0) + 1);
+      return category === "INTERNAL_IP" || category === "INTERNAL_HOST"
+        ? `[${category}]`
+        : `[REDACTED_${category}]`;
+    });
+  });
+  return {
+    preview,
+    redactionCount: [...findings.values()].reduce((total, count) => total + count, 0),
+  };
+}
+
+function PrivacyPreview({ value }) {
+  const result = previewPrivacy(value);
+  return (
+    <div className="privacy-preview" role="status" style={{
+      marginTop: 6,
+      padding: "7px 9px",
+      border: "1px solid currentColor",
+      borderRadius: 8,
+      color: result.redactionCount ? "var(--warning, #a65d00)" : "var(--success, #16734a)",
+      fontSize: 12,
+    }}>
+      <strong>
+        Privacy Gate: {result.redactionCount
+          ? `${result.redactionCount} item(s) will be redacted`
+          : "Clean"}
+      </strong>
+      {result.redactionCount > 0 && (
+        <div className="privacy-redacted-preview" style={{ marginTop: 4, overflowWrap: "anywhere" }}>
+          Preview: {result.preview}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function AuthGate() {
   const [session, setSession] = useState(null);
   const [theme, setTheme] = useState(() => {
@@ -545,6 +600,7 @@ function Dashboard({ token, role, onLogout, theme, onToggleTheme }) {
               objects={stixObjects}
               alerts={alerts}
               error={panelErrors.stix}
+              api={api}
               onRefresh={loadDashboard}
               refreshing={refreshing}
             />
@@ -1025,9 +1081,11 @@ function ThreatAnalyzer({ api, onResult }) {
         </div>
         <label>Target
           <input name="target" value={form.target} onChange={updateField} required maxLength={2048} placeholder="e.g. signaling gateway" />
+          <PrivacyPreview value={form.target} />
         </label>
         <label>Payload / analyst context
           <textarea name="payload" value={form.payload} onChange={updateField} rows="3" placeholder="Describe the observed activity..." />
+          <PrivacyPreview value={form.payload} />
         </label>
         {error && <div className="inline-error" role="alert"><Icon name="alert" size={16} />{error}</div>}
         <button className="button button-primary analyze-button" type="submit" disabled={busy}>
@@ -1098,6 +1156,8 @@ function AlertTriage({
     actionType: "Other",
     remediationSteps: "",
     evidenceRef: "",
+    tlpLevel: "TLP:GREEN",
+    shareAnonymized: true,
   });
   useEffect(() => {
     if (selectedAlertId) setDrawerAlertId(selectedAlertId);
@@ -1140,7 +1200,13 @@ function AlertTriage({
       actionType = "DNS Sinkholed";
       remediationSteps = "Sinkhole the botnet domains in DNS and block associated command-and-control traffic.";
     }
-    setResolutionDraft({ actionType, remediationSteps, evidenceRef: "" });
+    setResolutionDraft({
+      actionType,
+      remediationSteps,
+      evidenceRef: "",
+      tlpLevel: "TLP:GREEN",
+      shareAnonymized: true,
+    });
     setResolutionAlertId(alert.alert_id);
     setVerificationNote("");
     setActionError("");
@@ -1298,6 +1364,25 @@ function AlertTriage({
                 {selectedAlert.resolution.verificationNote && <div className="proof-note">{selectedAlert.resolution.verificationNote}</div>}
               </section>
             )}
+            {selectedAlert.sharedProof && (
+              <section className="drawer-section proof-section">
+                <h3>Shared proof</h3>
+                <div className="proof-item"><span>SHA-256 evidence hash</span><code className="mono">{selectedAlert.sharedProof.evidenceHash}</code></div>
+                <div className="proof-item"><span>TLP 2.0 level</span><TlpBadge level={selectedAlert.sharedProof.tlpLevel} /></div>
+                <div className="proof-item"><span>Origin</span><strong>{selectedAlert.sharedProof.originLabel}</strong></div>
+                <div className="proof-item"><span>Privacy Gate</span><strong>{selectedAlert.sharedProof.privacyRedactions?.passed ? "Passed" : "Not checked"}</strong></div>
+              </section>
+            )}
+            {role === "admin" && selectedAlert.privateVault && (
+              <section className="drawer-section proof-section">
+                <h3>Private operator vault</h3>
+                <div className="proof-item"><span>Raw evidence reference</span><code>{selectedAlert.privateVault.rawEvidenceRef ?? "—"}</code></div>
+                <div className="proof-item"><span>Raw target</span><code>{selectedAlert.privateVault.rawTarget ?? "—"}</code></div>
+                <div className="proof-item"><span>Raw remediation</span><p>{selectedAlert.privateVault.rawRemediationSteps ?? "—"}</p></div>
+                <div className="proof-item"><span>Submitted by operator</span><strong>{selectedAlert.privateVault.submittedByOperator ?? "—"}</strong></div>
+                <div className="proof-item"><span>Submitted by</span><strong>{selectedAlert.privateVault.submittedBy ?? "—"}</strong></div>
+              </section>
+            )}
             <div className="drawer-actions">
               {selectedAlert.status === "pending_verification" ? (
                 role === "admin" ? (
@@ -1315,8 +1400,12 @@ function AlertTriage({
                   <label>Action type<select value={resolutionDraft.actionType} onChange={(event) => setResolutionDraft((current) => ({ ...current, actionType: event.target.value }))} required>
                     {["IP Blocklisted", "Rate Limit Applied", "DNS Sinkholed", "Patched", "Other"].map((action) => <option key={action} value={action}>{action}</option>)}
                   </select></label>
-                  <label>Remediation steps<textarea value={resolutionDraft.remediationSteps} onChange={(event) => setResolutionDraft((current) => ({ ...current, remediationSteps: event.target.value }))} required maxLength={5000} rows={4} /></label>
-                  <label>Evidence / Rule reference<input value={resolutionDraft.evidenceRef} onChange={(event) => setResolutionDraft((current) => ({ ...current, evidenceRef: event.target.value }))} placeholder="FW-RULE-402" required maxLength={500} /></label>
+                  <label>Remediation steps<textarea value={resolutionDraft.remediationSteps} onChange={(event) => setResolutionDraft((current) => ({ ...current, remediationSteps: event.target.value }))} required maxLength={5000} rows={4} /><PrivacyPreview value={resolutionDraft.remediationSteps} /></label>
+                  <label>Evidence / Rule reference<input value={resolutionDraft.evidenceRef} onChange={(event) => setResolutionDraft((current) => ({ ...current, evidenceRef: event.target.value }))} placeholder="FW-RULE-402" required maxLength={500} /><PrivacyPreview value={resolutionDraft.evidenceRef} /></label>
+                  <label>TLP 2.0 Level<select value={resolutionDraft.tlpLevel} onChange={(event) => setResolutionDraft((current) => ({ ...current, tlpLevel: event.target.value }))}>
+                    {["TLP:CLEAR", "TLP:GREEN", "TLP:AMBER", "TLP:AMBER+STRICT", "TLP:RED"].map((level) => <option key={level} value={level}>{level}</option>)}
+                  </select></label>
+                  <label className="checkbox-label"><input type="checkbox" checked={resolutionDraft.shareAnonymized} onChange={(event) => setResolutionDraft((current) => ({ ...current, shareAnonymized: event.target.checked }))} />Anonymize originating operator</label>
                   <div className="drawer-action-row">
                     <button className="button button-primary" type="submit" disabled={Boolean(pending)}>{pending === `${selectedAlert.alert_id}:resolved` ? "Submitting..." : "Submit proof"}</button>
                     <button className="button button-secondary" type="button" onClick={() => setResolutionAlertId("")} disabled={Boolean(pending)}>Cancel</button>
@@ -1347,12 +1436,35 @@ function StatusBadge({ status }) {
   return <span className={`status-badge status-${normalized}`}>{label}</span>;
 }
 
-function StixFeed({ objects, alerts, error, onRefresh, refreshing }) {
+function TlpBadge({ level = "TLP:GREEN" }) {
+  const colors = {
+    "TLP:CLEAR": ["#e9ecef", "#343a40"],
+    "TLP:GREEN": ["#d9f3e5", "#17633b"],
+    "TLP:AMBER": ["#fff0c2", "#805700"],
+    "TLP:AMBER+STRICT": ["#ffe1bf", "#8a3f00"],
+    "TLP:RED": ["#ffdddd", "#8f2020"],
+  };
+  const [background, foreground] = colors[level] ?? colors["TLP:GREEN"];
+  return <span className={`tlp-badge ${level.toLowerCase().replaceAll(":", "-").replaceAll("+", "-")}`} style={{
+    display: "inline-flex",
+    alignItems: "center",
+    padding: "3px 8px",
+    borderRadius: 999,
+    backgroundColor: background,
+    color: foreground,
+    fontSize: 11,
+    fontWeight: 700,
+    whiteSpace: "nowrap",
+  }}>{level}</span>;
+}
+
+function StixFeed({ objects, alerts, error, api, onRefresh, refreshing }) {
   const [copiedId, setCopiedId] = useState("");
   const [copyError, setCopyError] = useState("");
   const [filter, setFilter] = useState("all");
   const [search, setSearch] = useState("");
   const [selectedObjectId, setSelectedObjectId] = useState("");
+  const [signatureStates, setSignatureStates] = useState({});
   const indicators = objects.filter((object) => object.type === "indicator");
   const relationships = objects.filter((object) => object.type === "relationship");
   const normalizedSearch = search.trim().toLowerCase();
@@ -1394,13 +1506,42 @@ function StixFeed({ objects, alerts, error, onRefresh, refreshing }) {
     }
   }
 
-  function exportBundle() {
-    const bundle = {
-      type: "bundle",
-      id: `bundle--${createUuid()}`,
-      objects,
-    };
-    downloadJson(bundle, "federated-telecom-stix-bundle.json");
+  async function exportBundle() {
+    setCopyError("");
+    try {
+      const bundle = await api("/api/stix/bundle");
+      downloadJson(bundle, "federated-telecom-stix-bundle.json");
+    } catch (requestError) {
+      setCopyError(requestError.message || "The STIX bundle could not be exported.");
+    }
+  }
+
+  async function verifyPlaybook(object) {
+    setSignatureStates((current) => ({ ...current, [object.id]: "checking" }));
+    try {
+      const result = await api("/api/stix/verify-playbook", {
+        method: "POST",
+        body: JSON.stringify({ courseOfAction: object }),
+      });
+      setSignatureStates((current) => ({
+        ...current,
+        [object.id]: result.valid ? "valid" : "tampered",
+      }));
+    } catch (requestError) {
+      setSignatureStates((current) => ({ ...current, [object.id]: "error" }));
+      setCopyError(requestError.message || "Playbook signature verification failed.");
+    }
+  }
+
+  async function copyPlaybookSection(object, suffix, value) {
+    setCopyError("");
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(value, null, 2));
+      setCopiedId(`${object.id}:${suffix}`);
+      window.setTimeout(() => setCopiedId(""), 1800);
+    } catch {
+      setCopyError("Clipboard access is unavailable in this browser.");
+    }
   }
 
   return (
@@ -1415,6 +1556,7 @@ function StixFeed({ objects, alerts, error, onRefresh, refreshing }) {
         </button>
       </div>
       <p className="panel-description">Structured indicators and verified mitigation playbooks ready for downstream threat-intelligence exchange.</p>
+      <p className="panel-footnote">TLP:RED and TLP:AMBER+STRICT objects are excluded automatically from peer exports.</p>
       {error && <div className="panel-warning"><Icon name="alert" size={15} />Indicator feed: {error}</div>}
       {copyError && <div className="inline-error" role="alert">{copyError}</div>}
       <div className="stix-feed-meta">
@@ -1472,6 +1614,15 @@ function StixFeed({ objects, alerts, error, onRefresh, refreshing }) {
             );
           })() : object.type === "course-of-action" ? (
             <article className="stix-object-card mitigation-card" key={object.id} onClick={() => setSelectedObjectId(object.id)}>
+              {(() => {
+                const verification = object.x_fti_verification ?? {};
+                const playbook = object.x_fti_playbook ?? {};
+                const workflowSteps = Object.entries(playbook.workflow ?? {})
+                  .filter(([, step]) => step?.type === "action");
+                const openc2 = object.x_fti_openc2;
+                const signatureState = signatureStates[object.id];
+                return (
+                  <>
               <div className="indicator-card-top">
                 <div><span className="indicator-type">VERIFIED MITIGATION</span><span className="indicator-id">{object.id}</span></div>
                 <div className="card-actions">
@@ -1486,12 +1637,46 @@ function StixFeed({ objects, alerts, error, onRefresh, refreshing }) {
                 </div>
               </div>
               <p className="indicator-name">{object.name}</p>
+              <div className="mitigation-proof-badges">
+                <TlpBadge level={verification.tlpLevel ?? object.labels?.[0]} />
+                <span>Origin: <strong>{verification.originLabel ?? "—"}</strong></span>
+                <span className="mono" title={verification.evidenceHash}>SHA-256 {verification.evidenceHash ? `${verification.evidenceHash.slice(0, 12)}…` : "—"}</span>
+              </div>
               <div className="playbook-copy">{object.description}</div>
               <div className="indicator-properties">
-                <div><span>Verified by</span><strong>{object.x_fti_verification?.verified_by ?? "—"}</strong></div>
-                <div><span>Verified at</span><strong>{object.x_fti_verification?.verified_at ? new Date(object.x_fti_verification.verified_at).toLocaleString() : "—"}</strong></div>
+                <div><span>Signature</span><strong>{verification.signatureAlgorithm ?? "—"}</strong></div>
+                <div><span>Signed at</span><strong>{verification.signedAt ? new Date(verification.signedAt).toLocaleString() : "—"}</strong></div>
                 <div><span>Linked indicator</span><strong>{relationships.find((relationship) => relationship.source_ref === object.id)?.target_ref ?? "—"}</strong></div>
               </div>
+              <details className="playbook-details" onClick={(event) => event.stopPropagation()}>
+                <summary>CACAO v2.0 Workflow Steps</summary>
+                <ol>{workflowSteps.map(([key, step]) => <li key={key}><strong>{step.name}</strong> — {step.description}</li>)}</ol>
+                <button className="copy-button" type="button" onClick={() => copyPlaybookSection(object, "playbook", playbook)}>
+                  <Icon name={copiedId === `${object.id}:playbook` ? "check" : "copy"} size={14} />
+                  {copiedId === `${object.id}:playbook` ? "Copied" : "Copy workflow JSON"}
+                </button>
+              </details>
+              {openc2 && (
+                <details className="playbook-details" onClick={(event) => event.stopPropagation()}>
+                  <summary>OpenC2 v1.0 JSON</summary>
+                  <pre className="json-preview">{JSON.stringify(openc2, null, 2)}</pre>
+                  <button className="copy-button" type="button" onClick={() => copyPlaybookSection(object, "openc2", openc2)}>
+                    <Icon name={copiedId === `${object.id}:openc2` ? "check" : "copy"} size={14} />
+                    {copiedId === `${object.id}:openc2` ? "Copied" : "Copy OpenC2 JSON"}
+                  </button>
+                </details>
+              )}
+              <div className="signature-verification">
+                <button className="button button-secondary" type="button" onClick={(event) => { event.stopPropagation(); verifyPlaybook(object); }} disabled={signatureState === "checking"}>
+                  {signatureState === "checking" ? "Verifying..." : "Verify Signature"}
+                </button>
+                {signatureState === "valid" && <strong role="status">Signature Valid</strong>}
+                {signatureState === "tampered" && <strong role="status">Tampered</strong>}
+                {signatureState === "error" && <strong role="status">Verification unavailable</strong>}
+              </div>
+                  </>
+                );
+              })()}
             </article>
           ) : null)}
         </div>
